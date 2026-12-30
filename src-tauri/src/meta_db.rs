@@ -543,10 +543,16 @@ pub fn save_metadata(
     source_url: Option<&str>,
 ) -> Result<(), AppError> {
     validate_rating(rating)?;
+    let source_url = normalize_source_url(source_url)?;
     ensure_metadata_row(tx, file_row_id)?;
     tx.execute(
         "UPDATE file_metadata SET notes = ?1, rating = ?2, source_url = ?3 WHERE file_row_id = ?4",
-        params![notes, rating.map(|v| v as i64), source_url, file_row_id],
+        params![
+            notes,
+            rating.map(|v| v as i64),
+            source_url.as_deref(),
+            file_row_id
+        ],
     )
     .map_err(db_err)?;
     tx.execute(
@@ -576,6 +582,46 @@ pub fn validate_rating(rating: Option<u8>) -> Result<(), AppError> {
         Some(value) if value > 5 => Err(AppError::Io("評価は0から5の範囲です".into())),
         _ => Ok(()),
     }
+}
+
+pub fn normalize_source_url(source_url: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(raw) = source_url else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_http_url(trimmed) {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err(AppError::Io(
+            "参照元URLは http または https のみ保存できます".into(),
+        ))
+    }
+}
+
+pub fn is_http_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.contains(char::is_whitespace) && !value.contains(char::is_whitespace)
+}
+
+pub fn list_all_tags(conn: &Connection) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM tags ORDER BY name")
+        .map_err(db_err)?;
+    let tags = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    Ok(tags)
 }
 
 pub fn normalize_tags(tags: &[String]) -> Vec<String> {
@@ -830,5 +876,42 @@ mod tests {
         assert!(validate_rating(Some(5)).is_ok());
         assert!(validate_rating(Some(6)).is_err());
         assert!(validate_rating(None).is_ok());
+    }
+
+    #[test]
+    fn source_url_accepts_only_http_and_https() {
+        assert_eq!(
+            normalize_source_url(Some(" https://example.com/a ")).unwrap(),
+            Some("https://example.com/a".into())
+        );
+        assert_eq!(
+            normalize_source_url(Some("http://example.com")).unwrap(),
+            Some("http://example.com".into())
+        );
+        assert_eq!(normalize_source_url(Some("")).unwrap(), None);
+        assert_eq!(normalize_source_url(None).unwrap(), None);
+        assert!(normalize_source_url(Some("javascript:alert(1)")).is_err());
+        assert!(normalize_source_url(Some("ftp://example.com")).is_err());
+        assert!(normalize_source_url(Some("https://")).is_err());
+        assert!(!is_http_url("file:///tmp/a"));
+    }
+
+    #[test]
+    fn lists_distinct_tag_names() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(id, last_path, size, created_at_ms, updated_at_ms)
+                 VALUES (1, '/tmp/a.bin', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            save_metadata(tx, 1, &["海".into(), "旅行".into()], None, None, None)
+        })
+        .unwrap();
+        let tags = db.with_read(list_all_tags).unwrap();
+        assert_eq!(tags, vec!["旅行".to_string(), "海".to_string()]);
     }
 }

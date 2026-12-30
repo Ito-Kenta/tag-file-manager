@@ -1,0 +1,259 @@
+/** @vitest-environment jsdom */
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Inspector } from "./Inspector";
+import { NOTES_AUTOSAVE_MS } from "../lib/metadataApi";
+import type { DirEntry } from "../lib/types";
+
+const invoke = vi.fn();
+const listeners: Array<(event: { payload: string[] }) => void> = [];
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invoke(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_name: string, handler: (event: { payload: string[] }) => void) => {
+    listeners.push(handler);
+    return () => {
+      const index = listeners.indexOf(handler);
+      if (index >= 0) {
+        listeners.splice(index, 1);
+      }
+    };
+  }),
+}));
+
+vi.mock("../lib/paths", async () => {
+  const actual = await vi.importActual<typeof import("../lib/paths")>("../lib/paths");
+  return {
+    ...actual,
+    isTauriRuntime: () => true,
+  };
+});
+
+function fileEntry(path = "/Photos/a.jpg"): DirEntry {
+  return {
+    name: "a.jpg",
+    path,
+    kind: "image",
+    extension: "jpg",
+    identity: { size: 1200, modifiedMs: 1_710_000_000_000, inode: 1 },
+    hidden: false,
+    dataless: false,
+    thumbnailEligible: true,
+    previewable: true,
+  };
+}
+
+function folderEntry(): DirEntry {
+  return {
+    name: "旅行",
+    path: "/Photos/旅行",
+    kind: "folder",
+    extension: null,
+    identity: { size: 0, modifiedMs: 1_710_000_000_000, inode: 2 },
+    hidden: false,
+    dataless: false,
+    thumbnailEligible: false,
+    previewable: false,
+  };
+}
+
+function metadata(overrides: Record<string, unknown> = {}) {
+  return {
+    path: "/Photos/a.jpg",
+    tags: ["旅行"],
+    notes: "既存メモ",
+    rating: 3,
+    sourceUrl: "https://example.com/a",
+    binding: "bound",
+    candidates: [],
+    ...overrides,
+  };
+}
+
+describe("Inspector metadata editor", () => {
+  beforeEach(() => {
+    listeners.length = 0;
+    invoke.mockReset();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata();
+      }
+      if (command === "list_all_tags") {
+        return ["仕事", "旅行", "海"];
+      }
+      if (command === "set_file_metadata") {
+        return metadata({
+          tags: args?.tags,
+          notes: args?.notes ?? null,
+          rating: args?.rating ?? null,
+          sourceUrl: args?.sourceUrl ?? null,
+        });
+      }
+      if (command === "open_source_url") {
+        return undefined;
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("shows metadata fields for a selected file", async () => {
+    render(<Inspector entry={fileEntry()} resolution={{ width: 100, height: 80 }} />);
+    expect(await screen.findByDisplayValue("既存メモ")).toBeTruthy();
+    expect(screen.getByText("旅行")).toBeTruthy();
+    expect(screen.getByLabelText("3つ星").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByDisplayValue("https://example.com/a")).toBeTruthy();
+  });
+
+  it("hides edit fields when nothing or a folder is selected", () => {
+    const { rerender } = render(<Inspector entry={null} resolution={null} />);
+    expect(screen.queryByLabelText("タグ")).toBeNull();
+    rerender(<Inspector entry={folderEntry()} resolution={null} />);
+    expect(screen.queryByLabelText("タグ")).toBeNull();
+    expect(screen.getByText("旅行")).toBeTruthy();
+  });
+
+  it("adds a tag with Enter and removes it with the × button or Backspace", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const input = await screen.findByLabelText("タグ");
+    await user.type(input, "海");
+    expect(await screen.findByRole("option", { name: "海" })).toBeTruthy();
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ tags: ["旅行", "海"] }),
+      );
+    });
+    await user.click(screen.getByRole("button", { name: "海を削除" }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ tags: ["旅行"] }),
+      );
+    });
+    await user.click(input);
+    await user.keyboard("{Backspace}");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ tags: [] }),
+      );
+    });
+  });
+
+  it("sets and clears a rating by clicking stars", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    await screen.findByDisplayValue("既存メモ");
+    await user.click(screen.getByLabelText("5つ星"));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ rating: 5 }),
+      );
+    });
+    await user.click(screen.getByLabelText("5つ星"));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ rating: null }),
+      );
+    });
+  });
+
+  it("does not save a non-http source URL", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const input = await screen.findByLabelText("参照元URL");
+    await user.clear(input);
+    await user.type(input, "javascript:alert(1)");
+    await user.tab();
+    expect((await screen.findByRole("alert")).textContent).toContain("http または https");
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ sourceUrl: "javascript:alert(1)" }),
+    );
+  });
+
+  it("opens a saved http URL through the Rust command", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    await user.click(await screen.findByRole("button", { name: "https://example.com/a" }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("open_source_url", {
+        url: "https://example.com/a",
+      });
+    });
+  });
+
+  it("autosaves notes after typing stops", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const notes = await screen.findByLabelText("ノート");
+    await user.clear(notes);
+    await user.type(notes, "更新したメモ");
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ notes: "更新したメモ" }),
+    );
+    await waitFor(
+      () => {
+        expect(invoke).toHaveBeenCalledWith(
+          "set_file_metadata",
+          expect.objectContaining({ notes: "更新したメモ" }),
+        );
+      },
+      { timeout: NOTES_AUTOSAVE_MS + 1500 },
+    );
+  });
+
+  it("reloads the selected file when metadata-changed includes its path", async () => {
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    expect(await screen.findByDisplayValue("既存メモ")).toBeTruthy();
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "get_file_metadata") {
+        return metadata({ notes: "監視後のメモ", tags: ["更新"] });
+      }
+      if (command === "list_all_tags") {
+        return ["更新"];
+      }
+      return metadata();
+    });
+    listeners.forEach((handler) => handler({ payload: ["/Photos/other.jpg"] }));
+    expect(screen.getByDisplayValue("既存メモ")).toBeTruthy();
+    listeners.forEach((handler) => handler({ payload: ["/Photos/a.jpg"] }));
+    expect(await screen.findByDisplayValue("監視後のメモ")).toBeTruthy();
+    expect(screen.getByText("更新")).toBeTruthy();
+  });
+
+  it("shows a readable error when saving fails", async () => {
+    const user = userEvent.setup();
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "get_file_metadata") {
+        return metadata();
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      if (command === "set_file_metadata") {
+        throw { code: "io", message: "メタ情報DBを開けません: locked" };
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    await screen.findByDisplayValue("既存メモ");
+    await user.click(screen.getByLabelText("1つ星"));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "メタ情報のデータベースを開けませんでした。",
+    );
+  });
+});
