@@ -4,6 +4,7 @@ mod flags;
 mod macos;
 mod persist;
 mod scan;
+mod sync;
 
 use crate::folder::canonicalize_existing;
 use batch::{
@@ -89,6 +90,19 @@ impl FsWatchState {
 pub fn install(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(FsWatchState::new());
     Ok(())
+}
+
+pub fn current_generation(app: &AppHandle) -> u64 {
+    app.try_state::<FsWatchState>()
+        .map(|state| {
+            state
+                .inner
+                .lock()
+                .expect("fs watch lock")
+                .generation
+                .load(Ordering::SeqCst)
+        })
+        .unwrap_or(0)
 }
 
 pub fn on_root_selected(app: &AppHandle, root: &Path) {
@@ -564,7 +578,8 @@ fn emit_batch(
     if !generation_is_current(guard.generation, guard.my_generation) {
         return false;
     }
-    let _ = app.emit(FS_WATCH_EVENT, payload);
+    let _ = app.emit(FS_WATCH_EVENT, payload.clone());
+    sync::schedule_watch_sync(app, &payload);
     overflow
 }
 
@@ -595,7 +610,8 @@ fn emit_scan_diff(
             generation: guard.my_generation,
         };
         if generation_is_current(guard.generation, guard.my_generation) {
-            let _ = app.emit(FS_WATCH_EVENT, payload);
+            let _ = app.emit(FS_WATCH_EVENT, payload.clone());
+            sync::schedule_watch_sync(app, &payload);
         }
         return;
     };
@@ -629,7 +645,8 @@ fn emit_scan_diff(
     if !generation_is_current(guard.generation, guard.my_generation) {
         return;
     }
-    let _ = app.emit(FS_WATCH_EVENT, payload);
+    let _ = app.emit(FS_WATCH_EVENT, payload.clone());
+    sync::schedule_watch_sync(app, &payload);
 }
 
 struct PersistRequest<'a> {

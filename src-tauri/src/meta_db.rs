@@ -238,6 +238,26 @@ pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecor
     .map_err(db_err)
 }
 
+/// Bound rows whose `last_path` is exactly `prefix` or a descendant of it.
+/// Filtering happens in Rust so `%` / `_` in file names cannot widen a LIKE match.
+pub fn find_bound_under_tx(conn: &Connection, prefix: &str) -> Result<Vec<FileRecord>, AppError> {
+    let prefix = prefix.trim_end_matches('/');
+    let child_prefix = format!("{prefix}/");
+    let rows = query_records(
+        conn,
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE last_path IS NOT NULL"),
+        [],
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row.last_path
+                .as_deref()
+                .is_some_and(|path| path == prefix || path.starts_with(&child_prefix))
+        })
+        .collect())
+}
+
 pub fn find_by_volume_file_tx(
     conn: &Connection,
     volume_id: &str,

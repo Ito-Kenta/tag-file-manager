@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FileGrid } from "./components/FileGrid";
+import { useFsWatch } from "./hooks/useFsWatch";
 import { Inspector } from "./components/Inspector";
 import { PaneSplitter } from "./components/PaneSplitter";
 import { PreviewOverlay } from "./components/PreviewOverlay";
@@ -15,6 +16,10 @@ import {
   demoPreviewSrc,
 } from "./demo/library";
 import { diffVisibleThumbnails, isCurrentLoad, sidebarInstanceKey } from "./lib/browser";
+import {
+  keepSelectionAfterReload,
+  keepThumbnailsForEntries,
+} from "./lib/fsWatch";
 import { canOpenPreview, listingMessage } from "./lib/fileKind";
 import { clampThumbSize, THUMB_SIZE_DEFAULT } from "./lib/layout";
 import { mediaSrc } from "./lib/mediaSrc";
@@ -78,9 +83,14 @@ export default function App() {
   } | null>(null);
   const generationRef = useRef(0);
   const loadIdRef = useRef(0);
+  const refreshIdRef = useRef(0);
   const requestedRef = useRef(new Set<string>());
   const tokenRef = useRef(0);
   const pathTokensRef = useRef(new Map<string, number>());
+  const currentPathRef = useRef(currentPath);
+  const selectedPathRef = useRef(selectedPath);
+  const scrollTopRef = useRef(0);
+  const [restoreScrollTop, setRestoreScrollTop] = useState<number | null>(null);
 
   const sortedEntries = useMemo(() => sortEntries(entries, sort), [entries, sort]);
   const selectedEntry =
@@ -102,6 +112,9 @@ export default function App() {
     }
     const loadId = loadIdRef.current + 1;
     loadIdRef.current = loadId;
+    refreshIdRef.current += 1;
+    scrollTopRef.current = 0;
+    setRestoreScrollTop(null);
     setLoading(true);
     setErrorCode(null);
     setSelectedPath(null);
@@ -163,6 +176,83 @@ export default function App() {
       }
     }
   }, []);
+
+  const refreshFolder = useCallback(async (nextSelectedPath: string | null) => {
+    const path = currentPathRef.current;
+    if (!path || !isTauriRuntime()) {
+      return;
+    }
+    const loadId = loadIdRef.current;
+    const refreshId = refreshIdRef.current + 1;
+    refreshIdRef.current = refreshId;
+    const scrollTop = scrollTopRef.current;
+    try {
+      const listing = await invoke<ListDirectoryResponse>("list_folder", {
+        path,
+      });
+      if (
+        refreshId !== refreshIdRef.current ||
+        !isCurrentLoad(loadId, loadIdRef.current) ||
+        currentPathRef.current !== path
+      ) {
+        return;
+      }
+      const entryPaths = listing.entries.map((entry) => entry.path);
+      setCurrentPath(listing.path);
+      setEntries(listing.entries);
+      setSelectedPath(keepSelectionAfterReload(nextSelectedPath, entryPaths));
+      setThumbnails((current) => keepThumbnailsForEntries(current, entryPaths));
+      setRestoreScrollTop(scrollTop);
+      const mediaPaths = listing.entries
+        .filter((entry) => entry.kind === "image" || entry.kind === "video")
+        .map((entry) => entry.path);
+      if (mediaPaths.length > 0) {
+        void invoke<Array<{ path: string; dataless: boolean }>>("probe_cloud_files", {
+          paths: mediaPaths,
+        }).then((rows) => {
+          if (
+            refreshId !== refreshIdRef.current ||
+            !isCurrentLoad(loadId, loadIdRef.current)
+          ) {
+            return;
+          }
+          const cloud = new Map(rows.map((row) => [row.path, row.dataless]));
+          setEntries((current) =>
+            current.map((entry) => {
+              const dataless = cloud.get(entry.path);
+              if (dataless === undefined) {
+                return entry;
+              }
+              return {
+                ...entry,
+                dataless,
+                thumbnailEligible: entry.thumbnailEligible && !dataless,
+                previewable: entry.previewable && !dataless,
+              };
+            }),
+          );
+        });
+      }
+    } catch (error) {
+      if (
+        refreshId !== refreshIdRef.current ||
+        !isCurrentLoad(loadId, loadIdRef.current)
+      ) {
+        return;
+      }
+      setErrorCode(isCommandError(error) ? error.code : "io");
+    }
+  }, []);
+
+  useFsWatch({
+    enabled: !demo && Boolean(root && currentPath),
+    root,
+    currentPath,
+    selectedPath,
+    onReload: (nextSelectedPath) => {
+      void refreshFolder(nextSelectedPath ?? selectedPathRef.current);
+    },
+  });
 
   async function openFolder() {
     if (!isTauriRuntime()) {
@@ -233,8 +323,23 @@ export default function App() {
   }
 
   useEffect(() => {
+    currentPathRef.current = currentPath;
+    selectedPathRef.current = selectedPath;
+  }, [currentPath, selectedPath]);
+
+  useEffect(() => {
     applyThemeFromQuery();
   }, []);
+
+  useEffect(() => {
+    if (restoreScrollTop === null) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      setRestoreScrollTop(null);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [restoreScrollTop]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -390,6 +495,10 @@ export default function App() {
               selectedPath={selectedPath}
               thumbnails={thumbnails}
               thumbSize={thumbSize}
+              restoreScrollTop={restoreScrollTop}
+              onScrollTop={(scrollTop) => {
+                scrollTopRef.current = scrollTop;
+              }}
               onSelect={(entry) => {
                 setSelectedPath(entry.path);
                 setResolution(null);
