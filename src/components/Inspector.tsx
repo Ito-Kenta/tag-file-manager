@@ -92,6 +92,7 @@ function MetadataEditor({ path }: { path: string }) {
   const savedRef = useRef(saved);
   const aliveRef = useRef(true);
   const readyRef = useRef(false);
+  const committedSourceUrlRef = useRef("");
   const saveChain = useRef(Promise.resolve());
   const persistRef = useRef<(next: MetadataDraft, sourceUrl?: string) => Promise<void>>(
     async () => undefined,
@@ -114,6 +115,10 @@ function MetadataEditor({ path }: { path: string }) {
     setSaved(next);
   }
 
+  function rememberCommittedSourceUrl(next: string) {
+    committedSourceUrlRef.current = next;
+  }
+
   function rememberTagInput(next: string) {
     setTagInput(next);
   }
@@ -129,9 +134,16 @@ function MetadataEditor({ path }: { path: string }) {
       }
       const incoming = draftFromMetadata(metadata);
       if (preserveEdits && readyRef.current) {
+        const urlUnchanged =
+          draftRef.current.sourceUrl === savedRef.current.sourceUrl &&
+          committedSourceUrlRef.current === savedRef.current.sourceUrl;
         rememberDraft(mergeReloadedDraft(draftRef.current, savedRef.current, incoming));
+        if (urlUnchanged) {
+          rememberCommittedSourceUrl(incoming.sourceUrl);
+        }
       } else {
         rememberDraft(incoming);
+        rememberCommittedSourceUrl(incoming.sourceUrl);
         rememberTagInput("");
         setActiveSuggestion(-1);
         setUrlError(null);
@@ -152,14 +164,21 @@ function MetadataEditor({ path }: { path: string }) {
     }
   }
 
-  function persist(next: MetadataDraft, sourceUrl = savedRef.current.sourceUrl) {
+  function persist(next: MetadataDraft, sourceUrl = committedSourceUrlRef.current) {
     if (!readyRef.current) {
       return Promise.resolve();
     }
-    const payload = { ...next, sourceUrl };
+    rememberCommittedSourceUrl(sourceUrl);
     saveChain.current = saveChain.current
       .catch(() => undefined)
       .then(async () => {
+        const payload = {
+          ...draftRef.current,
+          tags: next.tags,
+          notes: next.notes,
+          rating: next.rating,
+          sourceUrl: committedSourceUrlRef.current,
+        };
         try {
           const stored = await setFileMetadata(path, payload);
           if (!aliveRef.current) {
@@ -205,6 +224,7 @@ function MetadataEditor({ path }: { path: string }) {
         const next = draftFromMetadata(metadata);
         rememberDraft(next);
         rememberSaved(next);
+        rememberCommittedSourceUrl(next.sourceUrl);
         setAllTags(tags);
         setError(null);
         setUrlError(null);
@@ -290,9 +310,10 @@ function MetadataEditor({ path }: { path: string }) {
     const value = draftRef.current.sourceUrl.trim();
     if (!value) {
       setUrlError(null);
-      if (savedRef.current.sourceUrl) {
+      if (savedRef.current.sourceUrl || committedSourceUrlRef.current) {
         const next = { ...draftRef.current, sourceUrl: "" };
         rememberDraft(next);
+        rememberCommittedSourceUrl("");
         void persist(next, "");
       }
       return;
@@ -302,9 +323,10 @@ function MetadataEditor({ path }: { path: string }) {
       return;
     }
     setUrlError(null);
-    if (value !== (savedRef.current.sourceUrl ?? "")) {
+    if (value !== committedSourceUrlRef.current) {
       const next = { ...draftRef.current, sourceUrl: value };
       rememberDraft(next);
+      rememberCommittedSourceUrl(value);
       void persist(next, value);
     }
   }

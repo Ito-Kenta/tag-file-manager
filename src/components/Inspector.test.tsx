@@ -384,6 +384,125 @@ describe("Inspector metadata editor", () => {
     expect(screen.getByDisplayValue("入力中")).toBeTruthy();
   });
 
+  it("keeps a newly committed URL when rating is saved immediately after", async () => {
+    const user = userEvent.setup();
+    let releaseFirst: (() => void) | undefined;
+    let saveCount = 0;
+    const stored: {
+      tags: string[];
+      notes: string | null;
+      rating: number | null;
+      sourceUrl: string | null;
+    } = {
+      tags: ["旅行"],
+      notes: "既存メモ",
+      rating: 3,
+      sourceUrl: "https://example.com/a",
+    };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata(stored);
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      if (command === "set_file_metadata") {
+        saveCount += 1;
+        if (saveCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        stored.tags = (args?.tags as string[]) ?? stored.tags;
+        stored.notes = (args?.notes as string | null) ?? null;
+        stored.rating = (args?.rating as number | null) ?? null;
+        stored.sourceUrl = (args?.sourceUrl as string | null) ?? null;
+        return metadata(stored);
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/new");
+    await user.tab();
+    await waitFor(() => {
+      expect(releaseFirst).toBeTypeOf("function");
+    });
+    await user.click(screen.getByLabelText("2つ星"));
+    releaseFirst?.();
+    await waitFor(() => {
+      expect(stored.sourceUrl).toBe("https://example.com/new");
+      expect(stored.rating).toBe(2);
+    });
+    const saves = invoke.mock.calls.filter((call) => call[0] === "set_file_metadata");
+    expect(saves[saves.length - 1]?.[1]).toEqual(
+      expect.objectContaining({
+        rating: 2,
+        sourceUrl: "https://example.com/new",
+      }),
+    );
+  });
+
+  it("keeps a cleared URL when another field is saved immediately after", async () => {
+    const user = userEvent.setup();
+    let releaseFirst: (() => void) | undefined;
+    let saveCount = 0;
+    const stored: {
+      tags: string[];
+      notes: string | null;
+      rating: number | null;
+      sourceUrl: string | null;
+    } = {
+      tags: ["旅行"],
+      notes: "既存メモ",
+      rating: 3,
+      sourceUrl: "https://example.com/a",
+    };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata(stored);
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      if (command === "set_file_metadata") {
+        saveCount += 1;
+        if (saveCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        stored.rating = (args?.rating as number | null) ?? null;
+        stored.sourceUrl = (args?.sourceUrl as string | null) ?? null;
+        stored.tags = (args?.tags as string[]) ?? stored.tags;
+        stored.notes = (args?.notes as string | null) ?? null;
+        return metadata(stored);
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.tab();
+    await waitFor(() => {
+      expect(releaseFirst).toBeTypeOf("function");
+    });
+    await user.click(screen.getByLabelText("2つ星"));
+    releaseFirst?.();
+    await waitFor(() => {
+      expect(stored.sourceUrl).toBeNull();
+      expect(stored.rating).toBe(2);
+    });
+    const saves = invoke.mock.calls.filter((call) => call[0] === "set_file_metadata");
+    expect(saves[saves.length - 1]?.[1]).toEqual(
+      expect.objectContaining({
+        rating: 2,
+        sourceUrl: null,
+      }),
+    );
+  });
+
   it("shows a readable error when saving fails", async () => {
     const user = userEvent.setup();
     invoke.mockImplementation(async (command: string) => {
