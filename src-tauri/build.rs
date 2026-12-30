@@ -1,0 +1,19 @@
+fn main() {
+    tauri_build::build();
+
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target == "macos" {
+        println!("cargo:rerun-if-changed=native/thumbnail.m");
+        println!("cargo:rerun-if-changed=native/thumbnail.h");
+        cc::Build::new()
+            .file("native/thumbnail.m")
+            .include("native")
+            .flag("-fobjc-arc")
+            .compile("qlthumb");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=QuickLookThumbnailing");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+    }
+}
