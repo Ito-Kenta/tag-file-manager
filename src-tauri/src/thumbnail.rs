@@ -309,7 +309,19 @@ mod tests {
     use super::*;
     use crate::cache::default_cache_dir;
     use std::io::Write;
+    use std::sync::MutexGuard;
     use tempfile::tempdir;
+
+    /// Quick Look の世代と request_id はプロセス共有なので、ネイティブ状態に触るテストを直列化する。
+    static NATIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn native_test_guard(engine: &ThumbnailEngine) -> MutexGuard<'static, ()> {
+        let guard = NATIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.set_native_generation(engine.current_generation());
+        guard
+    }
 
     #[test]
     fn skips_non_media_and_does_not_read_whole_file() {
@@ -319,6 +331,7 @@ mod tests {
         f.write_all(b"hello").unwrap();
 
         let engine = ThumbnailEngine::new();
+        let _native = native_test_guard(&engine);
         let response = generate_thumbnail_blocking(
             &engine,
             dir.path(),
@@ -338,6 +351,7 @@ mod tests {
         let file = dir.path().join("photo.jpg");
         fs::write(&file, b"abc").unwrap();
         let engine = ThumbnailEngine::new();
+        let _native = native_test_guard(&engine);
         let stale = engine.current_generation();
         engine.bump_generation();
         let response =
@@ -351,6 +365,7 @@ mod tests {
         let file = dir.path().join("photo.jpg");
         fs::write(&file, b"abc").unwrap();
         let engine = ThumbnailEngine::new();
+        let _native = native_test_guard(&engine);
         engine.cancel_paths(&[(file.to_string_lossy().into_owned(), 3)]);
         let response = generate_thumbnail_blocking(
             &engine,
@@ -370,6 +385,7 @@ mod tests {
         let file = dir.path().join("photo.jpg");
         fs::write(&file, b"abc").unwrap();
         let engine = ThumbnailEngine::new();
+        let _native = native_test_guard(&engine);
         engine.cancel_paths(&[(file.to_string_lossy().into_owned(), 8)]);
         let cancelled = generate_thumbnail_blocking(
             &engine,

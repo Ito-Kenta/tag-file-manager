@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Local folder browser for images and videos"
 authors = ["Tag File Manager"]
 edition = "2021"
+rust-version = "1.97"
 
 [lib]
 name = "tag_file_manager_lib"
