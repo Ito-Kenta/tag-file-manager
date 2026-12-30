@@ -58,4 +58,4 @@ cargo test
 
 ## 権限
 
-Tauri の capability はダイアログ操作に限定しています。ファイル一覧とサムネイル生成は Rust 側で行い、asset protocol で WebView に渡すパスは、ユーザーが選択したフォルダとサムネイルキャッシュだけです。
+Tauri の capability はダイアログ操作に限定しています。ファイル一覧とサムネイル生成は Rust 側で行い、asset protocol の静的許可はアプリ専用キャッシュ（`$APPCACHE`）だけです。プレビュー用の media protocol は、いま選択しているフォルダだけを配信します。

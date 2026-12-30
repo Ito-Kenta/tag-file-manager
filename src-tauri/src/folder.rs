@@ -167,19 +167,61 @@ fn metadata_inode(meta: &fs::Metadata) -> Option<u64> {
     }
 }
 
+pub const SF_DATALESS: u32 = 0x4000_0000;
+pub const UF_DATALESS: u32 = 0x4000_0000;
+pub const UBIQUITOUS_NOT_DOWNLOADED: &str = "NSURLUbiquitousItemDownloadingStatusNotDownloaded";
+
+/// Pure metadata check used by tests. Does not inspect file contents.
+pub fn is_cloud_only_attrs(flags: u32, ubiquitous: bool, downloading_status: Option<&str>) -> bool {
+    if flags & SF_DATALESS != 0 || flags & UF_DATALESS != 0 {
+        return true;
+    }
+    if downloading_status == Some(UBIQUITOUS_NOT_DOWNLOADED) {
+        return true;
+    }
+    let _ = ubiquitous;
+    false
+}
+
 /// iCloud / File Provider placeholders. Reading these for thumbnails can trigger a download.
-pub fn is_dataless(meta: &fs::Metadata) -> bool {
+pub fn is_dataless_path(path: Option<&Path>, meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    let flags = {
+        use std::os::macos::fs::MetadataExt;
+        meta.st_flags()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let flags = {
+        let _ = meta;
+        0
+    };
+
+    if is_cloud_only_attrs(flags, false, None) {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
-        use std::os::macos::fs::MetadataExt;
-        const UF_DATALESS: u32 = 0x4000_0000;
-        meta.st_flags() & UF_DATALESS != 0
+        if let Some(path) = path {
+            return native_cloud_only(path);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = meta;
-        false
+        let _ = path;
     }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn native_cloud_only(path: &Path) -> bool {
+    use std::ffi::CString;
+    extern "C" {
+        fn tfm_is_cloud_only(path: *const std::os::raw::c_char) -> i32;
+    }
+    let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    unsafe { tfm_is_cloud_only(c_path.as_ptr()) == 1 }
 }
 
 pub fn is_hidden_metadata(name: &str, meta: &fs::Metadata) -> bool {
@@ -233,7 +275,7 @@ fn entry_from_path(path: &Path, show_hidden: bool) -> Result<Option<DirEntryDto>
 
     let is_dir = meta.is_dir() || (meta.is_symlink() && path.is_dir());
     let kind = classify_name(&name, is_dir);
-    let dataless = is_dataless(&meta);
+    let dataless = is_dataless_path(Some(path), &meta);
     let previewable = match kind {
         FileKind::Image => is_previewable_image(&name) && !dataless,
         FileKind::Video => is_previewable_video(&name) && !dataless,
@@ -410,5 +452,35 @@ mod tests {
         let folders = list_child_folders(dir.path(), dir.path(), false).unwrap();
         let names: Vec<_> = folders.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn cloud_only_attrs_cover_dataless_flag_and_file_provider_status() {
+        assert!(is_cloud_only_attrs(SF_DATALESS, false, None));
+        assert!(is_cloud_only_attrs(UF_DATALESS, false, None));
+        assert!(is_cloud_only_attrs(
+            0,
+            true,
+            Some(UBIQUITOUS_NOT_DOWNLOADED)
+        ));
+        assert!(is_cloud_only_attrs(
+            0,
+            false,
+            Some(UBIQUITOUS_NOT_DOWNLOADED)
+        ));
+        assert!(!is_cloud_only_attrs(
+            0,
+            true,
+            Some("NSURLUbiquitousItemDownloadingStatusCurrent")
+        ));
+        assert!(!is_cloud_only_attrs(0, false, None));
+    }
+
+    #[test]
+    fn asset_protocol_scope_is_app_cache_not_user_cache() {
+        let raw = std::fs::read_to_string("tauri.conf.json").unwrap();
+        assert!(raw.contains("$APPCACHE/**/*"));
+        assert!(!raw.contains("\"$CACHE/**/*\""));
+        assert!(!raw.contains("\"$CACHE/**\""));
     }
 }

@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { FileGrid } from "./components/FileGrid";
 import { PreviewOverlay } from "./components/PreviewOverlay";
 import { Sidebar } from "./components/Sidebar";
+import { diffVisibleThumbnails, isCurrentLoad, sidebarInstanceKey } from "./lib/browser";
 import { canOpenPreview, listingMessage } from "./lib/fileKind";
 import { folderTitle, isTauriRuntime } from "./lib/paths";
 import type {
@@ -24,9 +25,12 @@ export default function App() {
   const [preview, setPreview] = useState<DirEntry | null>(null);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const generationRef = useRef(0);
+  const loadIdRef = useRef(0);
   const requestedRef = useRef(new Set<string>());
 
   const loadFolder = useCallback(async (path: string) => {
+    const loadId = loadIdRef.current + 1;
+    loadIdRef.current = loadId;
     setLoading(true);
     setErrorCode(null);
     setSelectedPath(null);
@@ -35,20 +39,31 @@ export default function App() {
     setThumbnails({});
     try {
       const generation = await invoke<number>("cancel_thumbnails");
+      if (!isCurrentLoad(loadId, loadIdRef.current)) {
+        return;
+      }
       generationRef.current = generation;
       const listing = await invoke<ListDirectoryResponse>("list_folder", {
         path,
       });
+      if (!isCurrentLoad(loadId, loadIdRef.current)) {
+        return;
+      }
       setCurrentPath(listing.path);
       setParentPath(listing.parent);
       setEntries(listing.entries);
     } catch (error) {
+      if (!isCurrentLoad(loadId, loadIdRef.current)) {
+        return;
+      }
       setEntries([]);
       setParentPath(null);
       setCurrentPath(path);
       setErrorCode(isCommandError(error) ? error.code : "io");
     } finally {
-      setLoading(false);
+      if (isCurrentLoad(loadId, loadIdRef.current)) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -68,10 +83,14 @@ export default function App() {
 
   const requestVisibleThumbnails = useCallback((visible: DirEntry[]) => {
     const generation = generationRef.current;
-    for (const entry of visible) {
-      if (!entry.thumbnailEligible || requestedRef.current.has(entry.path)) {
-        continue;
+    const diff = diffVisibleThumbnails(requestedRef.current, visible);
+    if (diff.cancel.length > 0) {
+      for (const path of diff.cancel) {
+        requestedRef.current.delete(path);
       }
+      void invoke("cancel_thumbnail_paths", { paths: diff.cancel });
+    }
+    for (const entry of diff.request) {
       requestedRef.current.add(entry.path);
       void invoke<ThumbnailResponse>("request_thumbnail", {
         path: entry.path,
@@ -79,6 +98,7 @@ export default function App() {
       }).then((response) => {
         if (
           generation !== generationRef.current ||
+          !requestedRef.current.has(entry.path) ||
           response.status !== "ready" ||
           !response.cachePath
         ) {
@@ -144,6 +164,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <Sidebar
+        key={sidebarInstanceKey(root)}
         root={root}
         currentPath={currentPath}
         onOpen={(path) => void loadFolder(path)}

@@ -13,7 +13,7 @@ export function PreviewOverlay({ entry, onClose }: Props) {
   const [duration, setDuration] = useState(0);
   const [current, setCurrent] = useState(0);
   const [videoError, setVideoError] = useState(false);
-  const src = convertFileSrc(entry.path);
+  const src = convertFileSrc(entry.path, "media");
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -69,6 +69,7 @@ export function PreviewOverlay({ entry, onClose }: Props) {
           <video
             ref={videoRef}
             src={src}
+            preload="metadata"
             onPlay={() => setPlaying(true)}
             onPause={() => setPlaying(false)}
             onLoadedMetadata={(event) =>

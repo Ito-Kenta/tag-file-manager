@@ -5,8 +5,11 @@ fn main() {
     if target == "macos" {
         println!("cargo:rerun-if-changed=native/thumbnail.m");
         println!("cargo:rerun-if-changed=native/thumbnail.h");
+        println!("cargo:rerun-if-changed=native/fileinfo.m");
+        println!("cargo:rerun-if-changed=native/fileinfo.h");
         cc::Build::new()
             .file("native/thumbnail.m")
+            .file("native/fileinfo.m")
             .include("native")
             .flag("-fobjc-arc")
             .compile("qlthumb");

@@ -1,3 +1,4 @@
+use crate::access::should_forbid_previous_root;
 use crate::error::{AppError, CommandError};
 use crate::folder::{list_child_folders, list_directory, FolderNodeDto, ListDirectoryResponse};
 use crate::state::AppState;
@@ -18,14 +19,28 @@ fn allow_asset_dir(app: &AppHandle, path: &PathBuf, recursive: bool) -> Result<(
         })
 }
 
+fn forbid_asset_dir(app: &AppHandle, path: &PathBuf, recursive: bool) -> Result<(), CommandError> {
+    app.asset_protocol_scope()
+        .forbid_directory(path, recursive)
+        .map_err(|e| CommandError {
+            code: "scope".into(),
+            message: e.to_string(),
+        })
+}
+
 #[tauri::command]
 pub fn activate_root(
     app: AppHandle,
     state: State<AppState>,
     path: String,
 ) -> Result<String, CommandError> {
-    let canonical = state.set_root(PathBuf::from(path)).map_err(map_err)?;
+    let (canonical, previous) = state.set_root(PathBuf::from(path)).map_err(map_err)?;
 
+    if let Some(previous) = previous {
+        if should_forbid_previous_root(&previous, &canonical) {
+            forbid_asset_dir(&app, &previous, true)?;
+        }
+    }
     allow_asset_dir(&app, &canonical, true)?;
     allow_asset_dir(&app, &state.cache_dir, true)?;
     state.thumbnails.bump_generation();
@@ -73,6 +88,12 @@ pub async fn list_folders(
 #[tauri::command]
 pub fn cancel_thumbnails(state: State<AppState>) -> u64 {
     state.thumbnails.bump_generation()
+}
+
+#[tauri::command]
+pub fn cancel_thumbnail_paths(state: State<AppState>, paths: Vec<String>) {
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    state.thumbnails.cancel_paths(&paths);
 }
 
 #[tauri::command]

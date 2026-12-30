@@ -6,13 +6,31 @@
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 
 static NSMutableDictionary<NSNumber *, QLThumbnailGenerationRequest *> *gRequests;
-static NSMutableSet<NSNumber *> *gCancelled;
+static NSMutableDictionary<NSNumber *, NSNumber *> *gRequestGeneration;
 static NSLock *gLock;
+static uint64_t gGeneration = 1;
 
 __attribute__((constructor)) static void ql_init(void) {
     gRequests = [NSMutableDictionary dictionary];
-    gCancelled = [NSMutableSet set];
+    gRequestGeneration = [NSMutableDictionary dictionary];
     gLock = [[NSLock alloc] init];
+}
+
+static void ql_cancel_locked_requests(NSArray<QLThumbnailGenerationRequest *> *requests) {
+    QLThumbnailGenerator *generator = [QLThumbnailGenerator sharedGenerator];
+    for (QLThumbnailGenerationRequest *request in requests) {
+        [generator cancelRequest:request];
+    }
+}
+
+void ql_set_generation(uint64_t generation) {
+    [gLock lock];
+    gGeneration = generation;
+    NSArray<QLThumbnailGenerationRequest *> *requests = [gRequests allValues];
+    [gRequests removeAllObjects];
+    [gRequestGeneration removeAllObjects];
+    [gLock unlock];
+    ql_cancel_locked_requests(requests);
 }
 
 int ql_generate_thumbnail(
@@ -20,7 +38,8 @@ int ql_generate_thumbnail(
     const char *dst_path,
     double size,
     double scale,
-    uint64_t request_id
+    uint64_t request_id,
+    uint64_t generation
 ) {
     if (src_path == NULL || dst_path == NULL) {
         return 2;
@@ -30,8 +49,11 @@ int ql_generate_thumbnail(
         NSNumber *key = @(request_id);
 
         [gLock lock];
-        [gCancelled removeObject:key];
+        BOOL stale = generation != gGeneration;
         [gLock unlock];
+        if (stale) {
+            return 1;
+        }
 
         NSString *src = [NSString stringWithUTF8String:src_path];
         NSString *dst = [NSString stringWithUTF8String:dst_path];
@@ -49,18 +71,13 @@ int ql_generate_thumbnail(
         request.iconMode = NO;
 
         [gLock lock];
-        gRequests[key] = request;
-        BOOL alreadyCancelled = [gCancelled containsObject:key];
-        [gLock unlock];
-
-        if (alreadyCancelled) {
-            [[QLThumbnailGenerator sharedGenerator] cancelRequest:request];
-            [gLock lock];
-            [gRequests removeObjectForKey:key];
-            [gCancelled removeObject:key];
+        if (generation != gGeneration) {
             [gLock unlock];
             return 1;
         }
+        gRequests[key] = request;
+        gRequestGeneration[key] = @(generation);
+        [gLock unlock];
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block int result = 2;
@@ -69,9 +86,11 @@ int ql_generate_thumbnail(
             generateBestRepresentationForRequest:request
                                completionHandler:^(QLThumbnailRepresentation *representation, NSError *error) {
                                    [gLock lock];
-                                   BOOL cancelled = [gCancelled containsObject:key];
+                                   NSNumber *registered = gRequestGeneration[key];
+                                   BOOL cancelled = registered == nil || registered.unsignedLongLongValue != gGeneration ||
+                                                    generation != gGeneration;
                                    [gRequests removeObjectForKey:key];
-                                   [gCancelled removeObject:key];
+                                   [gRequestGeneration removeObjectForKey:key];
                                    [gLock unlock];
 
                                    if (cancelled) {
@@ -123,8 +142,9 @@ int ql_generate_thumbnail(
 void ql_cancel_thumbnail(uint64_t request_id) {
     NSNumber *key = @(request_id);
     [gLock lock];
-    [gCancelled addObject:key];
     QLThumbnailGenerationRequest *request = gRequests[key];
+    [gRequests removeObjectForKey:key];
+    [gRequestGeneration removeObjectForKey:key];
     [gLock unlock];
     if (request != nil) {
         [[QLThumbnailGenerator sharedGenerator] cancelRequest:request];
@@ -133,13 +153,9 @@ void ql_cancel_thumbnail(uint64_t request_id) {
 
 void ql_cancel_all_thumbnails(void) {
     [gLock lock];
-    NSArray<NSNumber *> *keys = [gRequests allKeys];
     NSArray<QLThumbnailGenerationRequest *> *requests = [gRequests allValues];
-    [gCancelled addObjectsFromArray:keys];
+    [gRequests removeAllObjects];
+    [gRequestGeneration removeAllObjects];
     [gLock unlock];
-
-    QLThumbnailGenerator *generator = [QLThumbnailGenerator sharedGenerator];
-    for (QLThumbnailGenerationRequest *request in requests) {
-        [generator cancelRequest:request];
-    }
+    ql_cancel_locked_requests(requests);
 }
