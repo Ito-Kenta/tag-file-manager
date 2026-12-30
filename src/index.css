@@ -353,6 +353,8 @@ input {
   border-radius: var(--radius);
   cursor: pointer;
   min-width: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .card:hover {
@@ -393,6 +395,7 @@ input {
 .card-name {
   font-size: 12px;
   line-height: 1.35;
+  min-height: calc(12px * 1.35 * 2);
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -402,6 +405,9 @@ input {
 
 .card-kind {
   font-size: var(--font-size-sm);
+  line-height: 16px;
+  height: 16px;
+  overflow: hidden;
   color: var(--fg-muted);
 }
 
@@ -507,7 +513,19 @@ input {
 }
 
 html[data-tauri] {
-  --titlebar-inset: 28px;
+  --titlebar-inset: 52px;
+}
+
+html[data-tauri] .sidebar {
+  padding-top: var(--titlebar-inset);
+}
+
+html[data-tauri] .toolbar {
+  padding-top: 0;
+}
+
+html[data-tauri] .inspector {
+  padding-top: var(--space-3);
 }
 
 html[data-tauri],

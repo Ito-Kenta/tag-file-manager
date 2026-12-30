@@ -3,7 +3,9 @@ import {
   DEFAULT_PANE_WIDTHS,
   PANE_STORAGE_KEY,
   clampPaneWidths,
+  displayPaneWidths,
   loadPaneWidths,
+  loadPreferredPaneWidths,
   savePaneWidths,
   type StorageLike,
 } from "./panes";
@@ -45,5 +47,17 @@ describe("pane width persistence", () => {
   it("ignores corrupt stored values", () => {
     const storage = memoryStorage({ [PANE_STORAGE_KEY]: "{not json" });
     expect(loadPaneWidths(storage, 1280)).toEqual(DEFAULT_PANE_WIDTHS);
+  });
+
+  it("keeps preferred widths when the window shrinks", () => {
+    const storage = memoryStorage();
+    const preferred = { sidebar: 360, inspector: 320 };
+    savePaneWidths(storage, preferred);
+    const display = displayPaneWidths(preferred, 900);
+    expect(display.sidebar + display.inspector).toBeLessThan(
+      preferred.sidebar + preferred.inspector,
+    );
+    expect(loadPreferredPaneWidths(storage)).toEqual(preferred);
+    expect(storage.getItem(PANE_STORAGE_KEY)).toBe(JSON.stringify(preferred));
   });
 });

@@ -20,8 +20,9 @@ import { clampThumbSize, THUMB_SIZE_DEFAULT } from "./lib/layout";
 import { mediaSrc } from "./lib/mediaSrc";
 import {
   browserStorage,
-  clampPaneWidths,
-  loadPaneWidths,
+  clampPreferredPaneWidths,
+  displayPaneWidths,
+  loadPreferredPaneWidths,
   savePaneWidths,
   type PaneWidths,
 } from "./lib/panes";
@@ -66,9 +67,11 @@ export default function App() {
   );
   const [thumbSize, setThumbSize] = useState(readThumbSize);
   const [sort, setSort] = useState<SortState>(DEFAULT_SORT);
-  const [panes, setPanes] = useState<PaneWidths>(() =>
-    loadPaneWidths(browserStorage(), window.innerWidth),
+  const [preferredPanes, setPreferredPanes] = useState<PaneWidths>(() =>
+    loadPreferredPaneWidths(browserStorage()),
   );
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const panes = displayPaneWidths(preferredPanes, windowWidth);
   const [resolution, setResolution] = useState<{
     width: number;
     height: number;
@@ -245,15 +248,15 @@ export default function App() {
 
   useEffect(() => {
     const onResize = () => {
-      setPanes((current) => clampPaneWidths(current, window.innerWidth));
+      setWindowWidth(window.innerWidth);
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
   useEffect(() => {
-    savePaneWidths(browserStorage(), panes);
-  }, [panes]);
+    savePaneWidths(browserStorage(), preferredPanes);
+  }, [preferredPanes]);
 
   useEffect(() => {
     browserStorage()?.setItem(THUMB_SIZE_KEY, String(thumbSize));
@@ -303,21 +306,23 @@ export default function App() {
   }, [demo, selectedEntry]);
 
   function resizeSidebar(delta: number) {
-    setPanes((current) =>
-      clampPaneWidths(
-        { ...current, sidebar: current.sidebar + delta },
-        window.innerWidth,
-      ),
-    );
+    setPreferredPanes((current) => {
+      const displayed = displayPaneWidths(current, window.innerWidth);
+      return clampPreferredPaneWidths({
+        ...current,
+        sidebar: displayed.sidebar + delta,
+      });
+    });
   }
 
   function resizeInspector(delta: number) {
-    setPanes((current) =>
-      clampPaneWidths(
-        { ...current, inspector: current.inspector - delta },
-        window.innerWidth,
-      ),
-    );
+    setPreferredPanes((current) => {
+      const displayed = displayPaneWidths(current, window.innerWidth);
+      return clampPreferredPaneWidths({
+        ...current,
+        inspector: displayed.inspector - delta,
+      });
+    });
   }
 
   if (!root || !currentPath) {

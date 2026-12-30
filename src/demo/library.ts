@@ -45,6 +45,7 @@ export const DEMO_ENTRIES: DirEntry[] = [
   entry("portrait.mp4", "video", 4_200_000, 1_715_000_000_000),
   entry("landscape.mov", "video", 8_100_000, 1_716_000_000_000),
   entry("notes.txt", "other", 1_200, 1_709_000_000_000),
+  entry("とても長いファイル名の縦長写真サンプル.jpg", "image", 64_000, 1_717_000_000_000),
 ];
 
 export const DEMO_THUMBS: Record<string, string> = {
@@ -55,6 +56,7 @@ export const DEMO_THUMBS: Record<string, string> = {
   "/Demo/wide-5x1.png": svgThumb(400, 80, "#b23b5a", "5:1"),
   "/Demo/portrait.mp4": svgThumb(180, 320, "#1f6f8b", "動画 縦"),
   "/Demo/landscape.mov": svgThumb(320, 180, "#3f4f8b", "動画 横"),
+  "/Demo/とても長いファイル名の縦長写真サンプル.jpg": svgThumb(200, 360, "#8a4b2f", "長名"),
 };
 
 export const DEMO_RESOLUTIONS: Record<string, { width: number; height: number }> = {
@@ -65,6 +67,7 @@ export const DEMO_RESOLUTIONS: Record<string, { width: number; height: number }>
   "/Demo/wide-5x1.png": { width: 1000, height: 200 },
   "/Demo/portrait.mp4": { width: 1080, height: 1920 },
   "/Demo/landscape.mov": { width: 1920, height: 1080 },
+  "/Demo/とても長いファイル名の縦長写真サンプル.jpg": { width: 1080, height: 1920 },
 };
 
 export function demoPreviewSrc(path: string): string {

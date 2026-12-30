@@ -1,6 +1,13 @@
 fn main() {
     tauri_build::build();
 
+    println!("cargo:rerun-if-changed=native/thumb_crop.c");
+    println!("cargo:rerun-if-changed=native/thumb_crop.h");
+    cc::Build::new()
+        .file("native/thumb_crop.c")
+        .include("native")
+        .compile("tfm_thumb_crop");
+
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target == "macos" {
         println!("cargo:rerun-if-changed=native/thumbnail.m");

@@ -1,4 +1,5 @@
 #import "thumbnail.h"
+#import "thumb_crop.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
@@ -69,7 +70,12 @@ static int tfm_read_orientation(NSURL *url, size_t *pixelWidth, size_t *pixelHei
     return orientation;
 }
 
-static CGImageRef tfm_crop_content(CGImageRef image, CGRect contentRect) {
+static CGImageRef tfm_crop_content(
+    CGImageRef image,
+    CGRect contentRect,
+    double requestedSize,
+    double requestedScale
+) {
     if (image == NULL) {
         return NULL;
     }
@@ -78,31 +84,28 @@ static CGImageRef tfm_crop_content(CGImageRef image, CGRect contentRect) {
     if (width == 0 || height == 0) {
         return CGImageRetain(image);
     }
-    CGRect bounds = CGRectMake(0, 0, (CGFloat)width, (CGFloat)height);
-    CGRect normalized = contentRect;
-    CGFloat maxX = CGRectGetMaxX(contentRect);
-    CGFloat maxY = CGRectGetMaxY(contentRect);
-    // contentRect may be reported in points while CGImage is in pixels.
-    if (maxX > 1.0 && maxY > 1.0 && maxX < (CGFloat)width * 0.7 && maxY < (CGFloat)height * 0.7) {
-        CGFloat scaleX = (CGFloat)width / MAX(maxX, 1.0);
-        CGFloat scaleY = (CGFloat)height / MAX(maxY, 1.0);
-        CGFloat scale = MIN(scaleX, scaleY);
-        if (scale > 1.4 && scale < 3.1) {
-            normalized = CGRectApplyAffineTransform(
-                contentRect, CGAffineTransformMakeScale(scale, scale));
-        }
-    }
-    CGRect crop = CGRectIntersection(normalized, bounds);
-    if (CGRectIsEmpty(crop) || CGRectIsNull(crop)) {
+
+    // Scale comes from CGImage pixels / (requested size × scale), not from
+    // contentRect coverage heuristics. Origin stays top-left: contentRect and
+    // CGImageCreateWithImageInRect both treat (0, 0) as the first pixel, y down.
+    TfmPixelRect mapped = tfm_content_rect_to_pixels(
+        contentRect.origin.x,
+        contentRect.origin.y,
+        contentRect.size.width,
+        contentRect.size.height,
+        (double)width,
+        (double)height,
+        requestedSize,
+        requestedScale > 0.0 ? requestedScale : 2.0
+    );
+    if (!mapped.valid) {
         return CGImageRetain(image);
     }
-    // Ignore tiny insets that are just antialiasing, but crop letterboxed Quick Look output.
-    if (crop.size.width >= (CGFloat)width - 1.0 && crop.size.height >= (CGFloat)height - 1.0) {
+    if (mapped.width >= (double)width - 1.0 && mapped.height >= (double)height - 1.0) {
         return CGImageRetain(image);
     }
-    if (crop.size.width < 2.0 || crop.size.height < 2.0) {
-        return CGImageRetain(image);
-    }
+
+    CGRect crop = CGRectMake(mapped.x, mapped.y, mapped.width, mapped.height);
     CGImageRef cropped = CGImageCreateWithImageInRect(image, crop);
     return cropped != NULL ? cropped : CGImageRetain(image);
 }
@@ -264,7 +267,8 @@ int ql_generate_thumbnail(
                                        return;
                                    }
 
-                                   CGImageRef cropped = tfm_crop_content(image, representation.contentRect);
+                                   CGImageRef cropped = tfm_crop_content(
+                                       image, representation.contentRect, size, scale > 0 ? scale : 2.0);
                                    CGImageRef corrected = tfm_correct_thumbnail(cropped, srcURL);
                                    BOOL ok = corrected != NULL && tfm_write_png(corrected, dst);
                                    if (corrected != NULL) {

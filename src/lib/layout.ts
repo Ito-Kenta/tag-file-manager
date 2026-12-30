@@ -10,7 +10,15 @@ export type FittedRect = Size & {
 
 export const GRID_PADDING = 16;
 export const GRID_GAP = 12;
-export const CARD_CHROME_HEIGHT = 58;
+/// Padding, gaps, two-line name, kind label, and borders. Must stay >= 77px
+/// so a wrapped filename cannot spill into the next virtualized row.
+export const CARD_CHROME_HEIGHT = 80;
+export const CARD_NAME_LINE_HEIGHT = 12 * 1.35;
+export const CARD_NAME_LINES = 2;
+export const CARD_KIND_HEIGHT = 16;
+export const CARD_PADDING_Y = 16;
+export const CARD_INNER_GAPS = 12;
+export const CARD_BORDER_Y = 2;
 export const THUMB_SIZE_MIN = 80;
 export const THUMB_SIZE_MAX = 240;
 export const THUMB_SIZE_DEFAULT = 128;
@@ -30,8 +38,18 @@ export function cardMinWidth(thumbSize: number): number {
   return clampThumbSize(thumbSize) + 24;
 }
 
+export function cardChromeHeight(): number {
+  return (
+    CARD_PADDING_Y +
+    CARD_INNER_GAPS +
+    CARD_NAME_LINE_HEIGHT * CARD_NAME_LINES +
+    CARD_KIND_HEIGHT +
+    CARD_BORDER_Y
+  );
+}
+
 export function cardHeight(thumbSize: number): number {
-  return clampThumbSize(thumbSize) + CARD_CHROME_HEIGHT;
+  return clampThumbSize(thumbSize) + Math.max(CARD_CHROME_HEIGHT, Math.ceil(cardChromeHeight()));
 }
 
 export function gridColumnCount(viewportWidth: number, thumbSize: number): number {

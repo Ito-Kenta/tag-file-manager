@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  CARD_CHROME_HEIGHT,
+  cardChromeHeight,
   cardHeight,
   fitContain,
   gridColumnCount,
@@ -103,6 +105,12 @@ describe("grid metrics", () => {
   it("changes column count with thumbnail size", () => {
     expect(gridColumnCount(800, 80)).toBeGreaterThan(gridColumnCount(800, 200));
     expect(cardHeight(160)).toBeGreaterThan(cardHeight(80));
+  });
+
+  it("reserves enough chrome for a two-line filename", () => {
+    expect(cardChromeHeight()).toBeGreaterThanOrEqual(77);
+    expect(cardHeight(128)).toBeGreaterThanOrEqual(128 + 77);
+    expect(cardHeight(128)).toBe(128 + Math.max(CARD_CHROME_HEIGHT, Math.ceil(cardChromeHeight())));
   });
 
   it("returns a zero box for invalid sizes", () => {

@@ -25,6 +25,13 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+export function clampPreferredPaneWidths(widths: PaneWidths): PaneWidths {
+  return {
+    sidebar: clamp(widths.sidebar, SIDEBAR_MIN, SIDEBAR_MAX),
+    inspector: clamp(widths.inspector, INSPECTOR_MIN, INSPECTOR_MAX),
+  };
+}
+
 export function clampPaneWidths(
   widths: PaneWidths,
   windowWidth: number,
@@ -63,12 +70,25 @@ export function parsePaneWidths(raw: string | null): PaneWidths | null {
   }
 }
 
+export function loadPreferredPaneWidths(
+  storage: StorageLike | null | undefined,
+): PaneWidths {
+  const parsed = parsePaneWidths(storage?.getItem(PANE_STORAGE_KEY) ?? null);
+  return clampPreferredPaneWidths(parsed ?? DEFAULT_PANE_WIDTHS);
+}
+
 export function loadPaneWidths(
   storage: StorageLike | null | undefined,
   windowWidth: number,
 ): PaneWidths {
-  const parsed = parsePaneWidths(storage?.getItem(PANE_STORAGE_KEY) ?? null);
-  return clampPaneWidths(parsed ?? DEFAULT_PANE_WIDTHS, windowWidth);
+  return clampPaneWidths(loadPreferredPaneWidths(storage), windowWidth);
+}
+
+export function displayPaneWidths(
+  preferred: PaneWidths,
+  windowWidth: number,
+): PaneWidths {
+  return clampPaneWidths(preferred, windowWidth);
 }
 
 export function savePaneWidths(
