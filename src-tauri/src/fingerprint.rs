@@ -394,7 +394,7 @@ fn getattrlist_buf(path: &Path, commonattr: u32, volattr: u32) -> Option<Vec<u8>
             &mut attrs as *mut AttrList as *mut libc::c_void,
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
-            libc::FSOPT_NOFOLLOW as u32,
+            libc::FSOPT_NOFOLLOW,
         )
     };
     if rc != 0 {
