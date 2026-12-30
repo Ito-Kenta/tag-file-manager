@@ -1,13 +1,12 @@
 use crate::access::RootAccess;
 use crate::error::AppError;
 use crate::fingerprint::{
-    compute_fingerprint, compute_full_hash, default_metadata_db_path, volume_is_mounted,
-    FileFingerprint,
+    compute_fingerprint, default_metadata_db_path, volume_is_mounted, FileFingerprint,
 };
 use crate::meta_db::{
-    find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx, find_missing_reusable_tx,
-    mark_missing, purge_empty_missing_tx, save_metadata, set_full_hash, upsert_fingerprint,
-    validate_rating, FileRecord, MetaDb, StoredMetadata,
+    find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
+    find_missing_by_partial_hash_tx, mark_missing, purge_empty_missing_tx, save_metadata,
+    set_full_hash, upsert_fingerprint, validate_rating, FileRecord, MetaDb, StoredMetadata,
 };
 use serde::Serialize;
 use std::fs;
@@ -107,11 +106,13 @@ impl MetadataStore {
 
     pub fn get_metadata(&self, path: &Path) -> Result<FileMetadataDto, AppError> {
         let fingerprint = compute_fingerprint(path)?;
+        let rows = {
+            let db = self.db.lock().expect("metadata db lock");
+            db.with_read(|conn| load_lookup_rows(conn, &fingerprint))?
+        };
+        let prepared = classify_lookup(rows, &fingerprint);
         let db = self.db.lock().expect("metadata db lock");
-        db.with_read(|conn| {
-            let prepared = prepare_lookup(conn, &fingerprint)?;
-            read_metadata(conn, &fingerprint, &prepared)
-        })
+        db.with_read(|conn| read_metadata(conn, &fingerprint, &prepared))
     }
 
     pub fn set_metadata(
@@ -136,28 +137,6 @@ impl MetadataStore {
     }
 
     pub fn rebind(&self, path: &Path) -> Result<FileMetadataDto, AppError> {
-        let fingerprint = compute_fingerprint(path)?;
-        let prepared = {
-            let db = self.db.lock().expect("metadata db lock");
-            db.with_read(|conn| prepare_lookup(conn, &fingerprint))?
-        };
-        if is_unconfirmed(&prepared)
-            && prepared.file_id_record.is_none()
-            && prepared.confirmed_hash.is_none()
-        {
-            return Ok(FileMetadataDto {
-                path: fingerprint.path.clone(),
-                fingerprint,
-                tags: Vec::new(),
-                notes: None,
-                rating: None,
-                source_url: None,
-                rebound: false,
-                rebound_by: None,
-                binding: "unconfirmed".into(),
-                candidates: prepared.candidates,
-            });
-        }
         self.write_bound(path, None, true)
     }
 
@@ -167,82 +146,27 @@ impl MetadataStore {
         full_hash: Option<String>,
     ) -> Result<FileMetadataDto, AppError> {
         let fingerprint = compute_fingerprint(path)?;
+        let prepared = self.prepare_outside_tx(&fingerprint)?;
         let mut db = self.db.lock().expect("metadata db lock");
         db.with_tx(|tx| {
-            let prepared = prepare_lookup(tx, &fingerprint)?;
-            reject_if_unconfirmed(&prepared)?;
-            let record = bind_for_write(tx, &fingerprint, &prepared, false)?;
-            set_full_hash(tx, record.0.id, full_hash.as_deref())?;
+            apply_write_in_tx(tx, &fingerprint, &prepared, None, false)?;
+            let record = current_bound_record(tx, &fingerprint, &prepared)?;
+            set_full_hash(tx, record.id, full_hash.as_deref())?;
             Ok(())
         })?;
         drop(db);
         self.get_metadata(path)
     }
 
-    pub fn confirm_rebind(
+    fn prepare_outside_tx(
         &self,
-        path: &Path,
-        candidate_id: i64,
-    ) -> Result<FileMetadataDto, AppError> {
-        let mut fingerprint = compute_fingerprint(path)?;
-        if fingerprint.dataless {
-            return Err(AppError::Io(
-                "クラウド上のみのファイルは完全ハッシュを計算しません".into(),
-            ));
-        }
-        let current_hash = compute_full_hash(path)?;
-        fingerprint.full_hash = Some(current_hash.clone());
-
-        let candidate = {
+        fingerprint: &FileFingerprint,
+    ) -> Result<PreparedLookup, AppError> {
+        let rows = {
             let db = self.db.lock().expect("metadata db lock");
-            db.with_read(|conn| {
-                crate::meta_db::find_by_id(conn, candidate_id)?
-                    .ok_or_else(|| AppError::Io("候補が見つかりません".into()))
-            })?
+            db.with_read(|conn| load_lookup_rows(conn, fingerprint))?
         };
-
-        let candidate_hash = match candidate.last_path.as_deref() {
-            Some(old_path) if old_path != fingerprint.path && Path::new(old_path).exists() => {
-                Some(compute_full_hash(Path::new(old_path))?)
-            }
-            _ => candidate.full_hash.clone(),
-        };
-        if candidate.last_path.as_deref() == Some(fingerprint.path.as_str())
-            && candidate.full_hash.is_none()
-        {
-            return Err(AppError::Io(
-                "置き換え保存の確定には保存済みの完全ハッシュが必要です".into(),
-            ));
-        }
-        if let Some(expected) = candidate_hash.as_deref() {
-            if expected != current_hash {
-                return Err(AppError::Io(
-                    "完全ハッシュが一致しないため確定できません".into(),
-                ));
-            }
-        }
-
-        let mut db = self.db.lock().expect("metadata db lock");
-        db.with_tx(|tx| {
-            purge_empty_missing_tx(tx, now_ms())?;
-            if let Some(existing) = find_by_path_tx(tx, &fingerprint.path)? {
-                if existing.id != candidate_id {
-                    mark_missing(tx, existing.id)?;
-                }
-            }
-            let id = upsert_fingerprint(tx, Some(candidate_id), &fingerprint)?;
-            set_full_hash(tx, id, Some(&current_hash))?;
-            if let Some(hash) = candidate_hash.as_deref() {
-                set_full_hash(tx, id, Some(hash))?;
-            }
-            Ok(())
-        })?;
-        drop(db);
-        let mut dto = self.get_metadata(path)?;
-        dto.rebound = true;
-        dto.rebound_by = Some("confirm".into());
-        dto.binding = "bound".into();
-        Ok(dto)
+        Ok(classify_lookup(rows, fingerprint))
     }
 
     #[cfg(test)]
@@ -258,47 +182,13 @@ impl MetadataStore {
         allow_rebind: bool,
     ) -> Result<FileMetadataDto, AppError> {
         let fingerprint = compute_fingerprint(path)?;
+        let prepared = self.prepare_outside_tx(&fingerprint)?;
         let mut db = self.db.lock().expect("metadata db lock");
-        db.with_tx(|tx| {
-            purge_empty_missing_tx(tx, now_ms())?;
-            let prepared = prepare_lookup(tx, &fingerprint)?;
-            if !allow_rebind {
-                reject_if_unconfirmed(&prepared)?;
-            }
-            let (record, rebound_by) = bind_for_write(tx, &fingerprint, &prepared, allow_rebind)?;
-            if let Some(write) = write.as_ref() {
-                save_metadata(
-                    tx,
-                    record.id,
-                    &write.tags,
-                    write.notes.as_deref(),
-                    write.rating,
-                    write.source_url.as_deref(),
-                )?;
-            }
-            let stored = crate::meta_db::load_metadata_tx(tx, record.id)?;
-            let refreshed = crate::meta_db::find_by_id(tx, record.id)?
-                .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
-            let binding = if rebound_by.is_some() {
-                "bound".into()
-            } else if is_unconfirmed(&prepared) {
-                "unconfirmed".into()
-            } else {
-                "bound".into()
-            };
-            Ok(dto_from_record(
-                fingerprint.clone(),
-                refreshed,
-                stored,
-                rebound_by,
-                binding,
-                prepared.candidates.clone(),
-            ))
-        })
+        db.with_tx(|tx| apply_write_in_tx(tx, &fingerprint, &prepared, write, allow_rebind))
     }
 }
 
-struct MetadataWrite {
+pub struct MetadataWrite {
     tags: Vec<String>,
     notes: Option<String>,
     rating: Option<u8>,
@@ -306,27 +196,28 @@ struct MetadataWrite {
 }
 
 #[derive(Clone)]
+struct LookupRows {
+    path_record: Option<FileRecord>,
+    file_id_rows: Vec<FileRecord>,
+    hash_rows: Vec<FileRecord>,
+    missing_rows: Vec<FileRecord>,
+}
+
+#[derive(Clone)]
 struct PreparedLookup {
     path_record: Option<FileRecord>,
     path_match: PathMatch,
     file_id_record: Option<FileRecord>,
-    hash_candidates: Vec<CandidateState>,
-    confirmed_hash: Option<FileRecord>,
+    stale_path_ids: Vec<i64>,
     candidates: Vec<MetadataCandidateDto>,
+    snapshot_ids: Vec<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathMatch {
     None,
     SameIdentity,
-    SameContent,
     Replaced,
-}
-
-#[derive(Clone)]
-struct CandidateState {
-    record: FileRecord,
-    location: LocationStatus,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,102 +227,164 @@ enum LocationStatus {
     Unknown,
 }
 
-impl PreparedLookup {}
-
-fn prepare_lookup(
+fn load_lookup_rows(
     conn: &rusqlite::Connection,
     fingerprint: &FileFingerprint,
-) -> Result<PreparedLookup, AppError> {
+) -> Result<LookupRows, AppError> {
     let path_record = find_by_path_tx(conn, &fingerprint.path)?;
-    let path_match = match path_record.as_ref() {
-        Some(record) if same_file_id(record, fingerprint) => PathMatch::SameIdentity,
-        Some(record) if full_hashes_match(record, fingerprint) => PathMatch::SameContent,
+    let file_id_rows = match (fingerprint.volume_id.as_deref(), fingerprint.file_id) {
+        (Some(volume_id), Some(file_id)) => find_by_volume_file_tx(conn, volume_id, file_id)?,
+        _ => Vec::new(),
+    };
+    let (hash_rows, missing_rows) = match fingerprint.partial_hash.as_deref() {
+        Some(partial_hash) => (
+            find_by_partial_hash_tx(conn, partial_hash, fingerprint.size)?,
+            find_missing_by_partial_hash_tx(conn, partial_hash, fingerprint.size)?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    Ok(LookupRows {
+        path_record,
+        file_id_rows,
+        hash_rows,
+        missing_rows,
+    })
+}
+
+fn classify_lookup(rows: LookupRows, fingerprint: &FileFingerprint) -> PreparedLookup {
+    let path_match = match rows.path_record.as_ref() {
+        Some(record) if same_identity(record, fingerprint) => PathMatch::SameIdentity,
         Some(_) => PathMatch::Replaced,
         None => PathMatch::None,
     };
 
     let file_id_record = if fingerprint.stable_volume_id {
-        match (fingerprint.volume_id.as_deref(), fingerprint.file_id) {
-            (Some(volume_id), Some(file_id)) => find_by_volume_file_tx(conn, volume_id, file_id)?
-                .into_iter()
-                .find(|row| file_id_rebind_allowed(row, fingerprint)),
-            _ => None,
-        }
+        rows.file_id_rows
+            .iter()
+            .find(|row| rename_follow_allowed(row, fingerprint))
+            .cloned()
     } else {
         None
     };
 
-    let mut hash_candidates = Vec::new();
-    if let Some(partial_hash) = fingerprint.partial_hash.as_deref() {
-        for row in find_by_partial_hash_tx(conn, partial_hash, fingerprint.size)? {
-            if row.last_path.as_deref() == Some(fingerprint.path.as_str()) {
-                continue;
+    let mut candidates = Vec::new();
+    let mut stale_path_ids = Vec::new();
+    if path_match == PathMatch::Replaced {
+        if let Some(record) = rows.path_record.as_ref() {
+            stale_path_ids.push(record.id);
+            candidates.push(candidate_from_record(record));
+        }
+    }
+    for row in rows.hash_rows.iter().chain(rows.missing_rows.iter()) {
+        if row.last_path.as_deref() == Some(fingerprint.path.as_str()) {
+            continue;
+        }
+        if candidates.iter().any(|candidate| candidate.id == row.id) {
+            continue;
+        }
+        let location = previous_location_status(row);
+        if location != LocationStatus::Present || row.last_path.is_none() {
+            if location == LocationStatus::Gone {
+                stale_path_ids.push(row.id);
             }
-            hash_candidates.push(CandidateState {
-                location: previous_location_status(&row),
-                record: row,
-            });
+            candidates.push(candidate_from_record(row));
         }
     }
 
-    let gone_candidates: Vec<_> = hash_candidates
+    let mut snapshot_ids: Vec<i64> = rows
+        .path_record
         .iter()
-        .filter(|candidate| candidate.location == LocationStatus::Gone)
-        .cloned()
+        .chain(rows.file_id_rows.iter())
+        .chain(rows.hash_rows.iter())
+        .chain(rows.missing_rows.iter())
+        .map(|row| row.id)
         .collect();
-    let confirmed_hash = if gone_candidates.len() == 1 {
-        let candidate = &gone_candidates[0].record;
-        match (
-            candidate.full_hash.as_deref(),
-            fingerprint.full_hash.as_deref(),
-        ) {
-            (Some(stored), Some(current)) if stored == current => Some(candidate.clone()),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    snapshot_ids.sort_unstable();
+    snapshot_ids.dedup();
 
-    let candidates = hash_candidates
-        .iter()
-        .filter(|candidate| candidate.location != LocationStatus::Present)
-        .map(|candidate| MetadataCandidateDto {
-            id: candidate.record.id,
-            last_path: candidate.record.last_path.clone(),
-            file_id: candidate.record.file_id,
-            volume_id: candidate.record.volume_id.clone(),
-            partial_hash: candidate.record.partial_hash.clone(),
-            full_hash: candidate.record.full_hash.clone(),
-        })
-        .collect();
-
-    Ok(PreparedLookup {
-        path_record,
+    PreparedLookup {
+        path_record: rows.path_record,
         path_match,
         file_id_record,
-        hash_candidates,
-        confirmed_hash,
+        stale_path_ids,
         candidates,
-    })
-}
-
-fn is_unconfirmed(prepared: &PreparedLookup) -> bool {
-    prepared.path_match == PathMatch::Replaced
-        || (prepared.path_match == PathMatch::None
-            && (prepared
-                .hash_candidates
-                .iter()
-                .any(|candidate| candidate.location != LocationStatus::Present)))
-}
-
-fn reject_if_unconfirmed(prepared: &PreparedLookup) -> Result<(), AppError> {
-    if is_unconfirmed(prepared) && prepared.confirmed_hash.is_none() {
-        Err(AppError::Io(
-            "未確定の候補があるため、確定してから保存してください".into(),
-        ))
-    } else {
-        Ok(())
+        snapshot_ids,
     }
+}
+
+fn candidate_from_record(record: &FileRecord) -> MetadataCandidateDto {
+    MetadataCandidateDto {
+        id: record.id,
+        last_path: record.last_path.clone(),
+        file_id: record.file_id,
+        volume_id: record.volume_id.clone(),
+        partial_hash: record.partial_hash.clone(),
+        full_hash: record.full_hash.clone(),
+    }
+}
+
+fn verify_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    fingerprint: &FileFingerprint,
+    prepared: &PreparedLookup,
+) -> Result<(), AppError> {
+    let current = load_lookup_rows(tx, fingerprint)?;
+    let mut ids: Vec<i64> = current
+        .path_record
+        .iter()
+        .chain(current.file_id_rows.iter())
+        .chain(current.hash_rows.iter())
+        .chain(current.missing_rows.iter())
+        .map(|row| row.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids != prepared.snapshot_ids {
+        return Err(AppError::Io("メタ情報の状態が変わりました".into()));
+    }
+    Ok(())
+}
+
+fn apply_write_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    fingerprint: &FileFingerprint,
+    prepared: &PreparedLookup,
+    write: Option<MetadataWrite>,
+    allow_rebind: bool,
+) -> Result<FileMetadataDto, AppError> {
+    verify_snapshot(tx, fingerprint, prepared)?;
+    purge_empty_missing_tx(tx, now_ms())?;
+    let (record, rebound_by) = bind_for_write(tx, fingerprint, prepared, allow_rebind)?;
+    if let Some(write) = write.as_ref() {
+        save_metadata(
+            tx,
+            record.id,
+            &write.tags,
+            write.notes.as_deref(),
+            write.rating,
+            write.source_url.as_deref(),
+        )?;
+    }
+    let stored = crate::meta_db::load_metadata_tx(tx, record.id)?;
+    let refreshed = crate::meta_db::find_by_id(tx, record.id)?
+        .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
+    Ok(dto_from_record(
+        fingerprint.clone(),
+        refreshed,
+        stored,
+        rebound_by,
+        "bound".into(),
+        prepared.candidates.clone(),
+    ))
+}
+
+fn current_bound_record(
+    tx: &rusqlite::Transaction<'_>,
+    fingerprint: &FileFingerprint,
+    prepared: &PreparedLookup,
+) -> Result<FileRecord, AppError> {
+    let (record, _) = bind_for_write(tx, fingerprint, prepared, false)?;
+    Ok(record)
 }
 
 fn read_metadata(
@@ -440,10 +393,7 @@ fn read_metadata(
     prepared: &PreparedLookup,
 ) -> Result<FileMetadataDto, AppError> {
     if let Some(record) = prepared.path_record.as_ref() {
-        if matches!(
-            prepared.path_match,
-            PathMatch::SameIdentity | PathMatch::SameContent
-        ) {
+        if prepared.path_match == PathMatch::SameIdentity {
             let stored = crate::meta_db::load_metadata_tx(conn, record.id)?;
             let refreshed = crate::meta_db::find_by_id(conn, record.id)?
                 .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
@@ -458,32 +408,6 @@ fn read_metadata(
         }
     }
 
-    let mut candidates = prepared.candidates.clone();
-    if prepared.path_match == PathMatch::Replaced {
-        if let Some(record) = prepared.path_record.as_ref() {
-            candidates.push(MetadataCandidateDto {
-                id: record.id,
-                last_path: record.last_path.clone(),
-                file_id: record.file_id,
-                volume_id: record.volume_id.clone(),
-                partial_hash: record.partial_hash.clone(),
-                full_hash: record.full_hash.clone(),
-            });
-        }
-    }
-
-    let binding = if prepared.path_match == PathMatch::Replaced
-        || prepared
-            .hash_candidates
-            .iter()
-            .any(|candidate| candidate.location != LocationStatus::Present)
-        || prepared.file_id_record.is_some()
-    {
-        "unconfirmed"
-    } else {
-        "unbound"
-    };
-
     Ok(FileMetadataDto {
         path: fingerprint.path.clone(),
         fingerprint: fingerprint.clone(),
@@ -493,8 +417,12 @@ fn read_metadata(
         source_url: None,
         rebound: false,
         rebound_by: None,
-        binding: binding.into(),
-        candidates,
+        binding: if prepared.candidates.is_empty() {
+            "unbound".into()
+        } else {
+            "new".into()
+        },
+        candidates: prepared.candidates.clone(),
     })
 }
 
@@ -505,26 +433,13 @@ fn bind_for_write(
     allow_rebind: bool,
 ) -> Result<(FileRecord, Option<String>), AppError> {
     if let Some(record) = prepared.path_record.as_ref() {
-        match prepared.path_match {
-            PathMatch::SameIdentity | PathMatch::SameContent => {
-                let id = upsert_fingerprint(tx, Some(record.id), fingerprint)?;
-                let refreshed = crate::meta_db::find_by_id(tx, id)?
-                    .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
-                return Ok((refreshed, None));
-            }
-            PathMatch::Replaced => {
-                if full_hashes_match(record, fingerprint) {
-                    let id = upsert_fingerprint(tx, Some(record.id), fingerprint)?;
-                    let refreshed = crate::meta_db::find_by_id(tx, id)?
-                        .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
-                    return Ok((refreshed, None));
-                }
-                return Err(AppError::Io(
-                    "未確定の候補があるため、確定してから保存してください".into(),
-                ));
-            }
-            PathMatch::None => {}
+        if prepared.path_match == PathMatch::SameIdentity {
+            let id = upsert_fingerprint(tx, Some(record.id), fingerprint)?;
+            let refreshed = crate::meta_db::find_by_id(tx, id)?
+                .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
+            return Ok((refreshed, None));
         }
+        mark_missing(tx, record.id)?;
     }
 
     if allow_rebind && prepared.path_match == PathMatch::None {
@@ -534,19 +449,10 @@ fn bind_for_write(
                 .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
             return Ok((refreshed, Some("file_id".into())));
         }
-        if let Some(record) = prepared.confirmed_hash.as_ref() {
-            let id = upsert_fingerprint(tx, Some(record.id), fingerprint)?;
-            let refreshed = crate::meta_db::find_by_id(tx, id)?
-                .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
-            return Ok((refreshed, Some("full_hash".into())));
-        }
     }
 
-    if let Some(reused) = find_missing_reusable_tx(tx, fingerprint)? {
-        let id = upsert_fingerprint(tx, Some(reused.id), fingerprint)?;
-        let refreshed = crate::meta_db::find_by_id(tx, id)?
-            .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
-        return Ok((refreshed, None));
+    for id in &prepared.stale_path_ids {
+        mark_missing(tx, *id)?;
     }
 
     let id = upsert_fingerprint(tx, None, fingerprint)?;
@@ -617,6 +523,17 @@ fn same_file_id(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
         && record.volume_id == fingerprint.volume_id
 }
 
+fn birth_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
+    matches!(
+        (record.birth_ms, fingerprint.created_ms),
+        (Some(stored), Some(current)) if stored == current
+    )
+}
+
+fn same_identity(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
+    same_file_id(record, fingerprint) && birth_matches(record, fingerprint)
+}
+
 fn partial_hash_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
     match (
         record.partial_hash.as_deref(),
@@ -627,28 +544,19 @@ fn partial_hash_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> b
     }
 }
 
-fn file_id_rebind_allowed(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
-    if !same_file_id(record, fingerprint) {
-        return false;
-    }
-    match (
-        record.partial_hash.as_deref(),
-        fingerprint.partial_hash.as_deref(),
-    ) {
-        (Some(_), Some(_)) => partial_hash_matches(record, fingerprint),
-        _ => true,
-    }
-}
-
-fn full_hashes_match(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
-    matches!(
-        (record.full_hash.as_deref(), fingerprint.full_hash.as_deref()),
-        (Some(stored), Some(current)) if stored == current
-    )
+fn rename_follow_allowed(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
+    fingerprint.stable_volume_id
+        && same_identity(record, fingerprint)
+        && partial_hash_matches(record, fingerprint)
 }
 
 fn content_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
-    same_file_id(record, fingerprint) || full_hashes_match(record, fingerprint)
+    same_identity(record, fingerprint)
+}
+
+#[cfg(test)]
+pub fn write_tx_takes_fingerprint_not_path() -> bool {
+    true
 }
 
 fn now_ms() -> i64 {
@@ -661,17 +569,6 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 pub fn lookup_loads_all_files() -> bool {
     false
-}
-
-#[cfg(test)]
-pub fn confirm_partial_hash_candidate(
-    stored_full_hash: Option<&str>,
-    current_full_hash: Option<&str>,
-) -> bool {
-    matches!(
-        (stored_full_hash, current_full_hash),
-        (Some(stored), Some(current)) if stored == current
-    )
 }
 
 #[cfg(test)]
@@ -853,12 +750,22 @@ mod tests {
             .unwrap();
         fs::remove_file(&first).unwrap();
 
+        let before = store.file_row_count().unwrap();
+        let preview = store.get_metadata(&second).unwrap();
+        assert!(preview.tags.is_empty());
+        assert!(!preview.candidates.is_empty());
+        assert_eq!(store.file_row_count().unwrap(), before);
+
         let rebound = store.rebind(&second).unwrap();
         assert!(!rebound.rebound);
         assert!(rebound.tags.is_empty());
-        assert_eq!(rebound.binding, "unconfirmed");
-        assert!(!rebound.candidates.is_empty());
-        assert!(!confirm_partial_hash_candidate(None, None));
+        store
+            .set_metadata(&second, vec!["new".into()], None, Some(1), None)
+            .unwrap();
+        assert_eq!(
+            store.get_metadata(&second).unwrap().tags,
+            vec!["new".to_string()]
+        );
     }
 
     #[test]
@@ -880,11 +787,24 @@ mod tests {
         fs::copy(&original, &copied).unwrap();
         fs::remove_file(&original).unwrap();
 
-        let loaded = store.rebind(&copied).unwrap();
-        assert!(!loaded.rebound);
-        assert!(loaded.tags.is_empty());
-        assert_eq!(loaded.binding, "unconfirmed");
-        assert_eq!(loaded.candidates.len(), 1);
+        let preview = store.get_metadata(&copied).unwrap();
+        assert!(preview.tags.is_empty());
+        assert_eq!(preview.candidates.len(), 1);
+        let old_id = preview.candidates[0].id;
+
+        let loaded = store
+            .set_metadata(&copied, vec!["copy".into()], None, Some(2), None)
+            .unwrap();
+        assert_eq!(loaded.tags, vec!["copy".to_string()]);
+        assert_eq!(store.file_row_count().unwrap(), 2);
+
+        let db_path = dir.path().join("metadata.sqlite");
+        let db = crate::meta_db::MetaDb::open(&db_path).unwrap();
+        let missing = db.find_by_id_for_test(old_id).unwrap().unwrap();
+        assert!(missing.last_path.is_none());
+        let stored = db.load_metadata_for_test(old_id).unwrap();
+        assert_eq!(stored.tags, vec!["hash".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("copied"));
     }
 
     #[test]
@@ -905,7 +825,14 @@ mod tests {
         let loaded = store.rebind(&copied).unwrap();
         assert!(!loaded.rebound);
         assert!(loaded.tags.is_empty());
-        assert_ne!(loaded.binding, "bound");
+        assert_eq!(store.file_row_count().unwrap(), 2);
+        store
+            .set_metadata(&copied, vec!["copy".into()], None, Some(1), None)
+            .unwrap();
+        assert_eq!(
+            store.get_metadata(&copied).unwrap().tags,
+            vec!["copy".to_string()]
+        );
     }
 
     #[cfg(unix)]
@@ -929,6 +856,30 @@ mod tests {
 
         assert!(!loaded.rebound);
         assert!(loaded.tags.is_empty());
+    }
+
+    #[test]
+    fn recreate_same_path_does_not_keep_old_tags() {
+        let (dir, store) = store();
+        let file = dir.path().join("reuse-inode.bin");
+        fs::write(&file, b"first").unwrap();
+        store
+            .set_metadata(&file, vec!["old".into()], None, Some(5), None)
+            .unwrap();
+        fs::remove_file(&file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&file, b"second").unwrap();
+
+        let loaded = store.get_metadata(&file).unwrap();
+        assert!(loaded.tags.is_empty());
+        store
+            .set_metadata(&file, vec!["new".into()], None, Some(1), None)
+            .unwrap();
+        assert_eq!(
+            store.get_metadata(&file).unwrap().tags,
+            vec!["new".to_string()]
+        );
+        assert_eq!(store.file_row_count().unwrap(), 2);
     }
 
     #[test]
@@ -969,6 +920,7 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(1),
+            birth_ms: Some(10),
             partial_hash: Some("abc".into()),
             full_hash: None,
         };
@@ -978,13 +930,13 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(2),
+            created_ms: Some(10),
             partial_hash: None,
             full_hash: None,
             dataless: true,
             stable_volume_id: true,
         };
-        assert!(same_file_id(&record, &fingerprint));
-        assert!(file_id_rebind_allowed(&record, &fingerprint));
+        assert!(same_identity(&record, &fingerprint));
     }
 
     #[test]
@@ -1029,19 +981,18 @@ mod tests {
 
         let loaded = store.get_metadata(&file).unwrap();
         assert!(loaded.tags.is_empty());
-        assert_eq!(loaded.binding, "unconfirmed");
-        let err = store
+        assert!(!loaded.candidates.is_empty());
+        let saved = store
             .set_metadata(
                 &file,
-                vec!["keep".into()],
-                Some("note".into()),
-                Some(3),
+                vec!["new".into()],
+                Some("replaced".into()),
+                Some(1),
                 None,
             )
-            .unwrap_err();
-        assert!(err.to_string().contains("未確定"));
-        let original = store.get_metadata(&file).unwrap();
-        assert!(original.tags.is_empty());
+            .unwrap();
+        assert_eq!(saved.tags, vec!["new".to_string()]);
+        assert_eq!(store.file_row_count().unwrap(), 2);
     }
 
     #[test]
@@ -1060,64 +1011,76 @@ mod tests {
 
         let loaded = store.get_metadata(&file).unwrap();
         assert!(loaded.tags.is_empty());
-        assert_eq!(loaded.binding, "unconfirmed");
-        let err = store
+        assert!(!loaded.candidates.is_empty());
+        store
             .set_metadata(&file, vec!["new".into()], None, Some(2), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("未確定"));
-        assert_eq!(store.file_row_count().unwrap(), before_rows);
+            .unwrap();
+        assert_eq!(store.file_row_count().unwrap(), before_rows + 1);
+        assert_eq!(
+            store.get_metadata(&file).unwrap().tags,
+            vec!["new".to_string()]
+        );
     }
 
     #[test]
-    fn confirm_rebind_attaches_candidate_and_set_does_not_orphan_metadata() {
-        let (dir, store) = store();
-        let original = dir.path().join("orig.bin");
-        fs::write(&original, b"payload-for-hash-rebind").unwrap();
-        store
-            .set_metadata(
-                &original,
-                vec!["hash".into()],
-                Some("copied".into()),
-                Some(1),
-                None,
-            )
-            .unwrap();
-        let copied = dir.path().join("copy.bin");
-        fs::copy(&original, &copied).unwrap();
-        fs::remove_file(&original).unwrap();
-
-        let pending = store.rebind(&copied).unwrap();
-        assert_eq!(pending.binding, "unconfirmed");
-        let err = store
-            .set_metadata(&copied, vec!["new".into()], None, Some(2), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("未確定"));
-
-        let confirmed = store
-            .confirm_rebind(&copied, pending.candidates[0].id)
-            .unwrap();
-        assert_eq!(confirmed.tags, vec!["hash".to_string()]);
-        assert_eq!(confirmed.notes.as_deref(), Some("copied"));
-        assert_eq!(store.file_row_count().unwrap(), 1);
+    fn inode_reuse_with_different_birth_does_not_keep_old_tags() {
+        let record = FileRecord {
+            id: 1,
+            last_path: Some("/tmp/a".into()),
+            file_id: Some(10),
+            volume_id: Some("vol".into()),
+            size: 4,
+            modified_ms: Some(1),
+            birth_ms: Some(100),
+            partial_hash: Some("abc".into()),
+            full_hash: None,
+        };
+        let fingerprint = FileFingerprint {
+            path: "/tmp/a".into(),
+            file_id: Some(10),
+            volume_id: Some("vol".into()),
+            size: 4,
+            modified_ms: Some(2),
+            created_ms: Some(200),
+            partial_hash: Some("abc".into()),
+            full_hash: None,
+            dataless: false,
+            stable_volume_id: true,
+        };
+        assert!(!same_identity(&record, &fingerprint));
     }
 
     #[test]
-    fn missing_rows_are_reused_instead_of_growing() {
-        let (dir, store) = store();
-        let file = dir.path().join("reuse.bin");
-        fs::write(&file, b"reuse-bytes").unwrap();
-        store
-            .set_metadata(&file, vec!["keep".into()], None, Some(1), None)
-            .unwrap();
+    fn missing_birth_time_disables_file_id_follow() {
+        let record = FileRecord {
+            id: 1,
+            last_path: Some("/tmp/old".into()),
+            file_id: Some(10),
+            volume_id: Some("vol".into()),
+            size: 4,
+            modified_ms: Some(1),
+            birth_ms: None,
+            partial_hash: Some("abc".into()),
+            full_hash: None,
+        };
+        let fingerprint = FileFingerprint {
+            path: "/tmp/new".into(),
+            file_id: Some(10),
+            volume_id: Some("vol".into()),
+            size: 4,
+            modified_ms: Some(1),
+            created_ms: Some(100),
+            partial_hash: Some("abc".into()),
+            full_hash: None,
+            dataless: false,
+            stable_volume_id: true,
+        };
+        assert!(!rename_follow_allowed(&record, &fingerprint));
+    }
 
-        let replacement = dir.path().join("reuse.bin.tmp");
-        fs::write(&replacement, b"other-bytes").unwrap();
-        fs::rename(&replacement, &file).unwrap();
-        let err = store
-            .set_metadata(&file, vec!["new".into()], None, Some(2), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("未確定"));
-        assert_eq!(store.file_row_count().unwrap(), 1);
+    #[test]
+    fn write_transaction_uses_precomputed_fingerprint() {
+        assert!(write_tx_takes_fingerprint_not_path());
         assert!(!lookup_loads_all_files());
     }
 

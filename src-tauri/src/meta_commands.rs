@@ -101,24 +101,6 @@ pub async fn rebind_file_metadata(
 }
 
 #[tauri::command]
-pub async fn confirm_rebind(
-    state: State<'_, AppState>,
-    runtime: State<'_, MetadataRuntime>,
-    path: String,
-    candidate: i64,
-) -> Result<FileMetadataDto, CommandError> {
-    let allowed = allowed_path(&state, &path)?;
-    let store = runtime_store(&runtime)?;
-    tauri::async_runtime::spawn_blocking(move || store.confirm_rebind(&allowed, candidate))
-        .await
-        .map_err(|e| CommandError {
-            code: "io".into(),
-            message: e.to_string(),
-        })?
-        .map_err(map_err)
-}
-
-#[tauri::command]
 pub async fn set_file_full_hash(
     state: State<'_, AppState>,
     runtime: State<'_, MetadataRuntime>,
