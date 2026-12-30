@@ -162,9 +162,18 @@ pub fn tmp_path_for_generation(path: &Path, generation: u64) -> PathBuf {
     path.with_file_name(format!("{name}.{generation}.tmp"))
 }
 
+/// Lock order is always `runtime` → `STORE_IO_LOCK`.
+/// `start_watching` holds the runtime mutex, then calls this to bump generation.
+/// Workers take only `STORE_IO_LOCK` while saving, never the runtime mutex.
+pub fn bump_generation_under_store_lock(generation: &AtomicU64) -> u64 {
+    let _guard = STORE_IO_LOCK.lock().expect("fs-watch store lock");
+    generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// Reload the store under a process-wide lock, replace only this root, then write.
 /// Generation is checked while the lock is held so a stale worker cannot restore
-/// an older snapshot of the whole file.
+/// an older snapshot of the whole file. Generation bumps also take this lock,
+/// so a switch cannot land between the check and the write.
 pub fn merge_save_checkpoint(
     path: &Path,
     checkpoint: WatchCheckpoint,
@@ -175,9 +184,38 @@ pub fn merge_save_checkpoint(
     if generation.load(Ordering::SeqCst) != my_generation {
         return Ok(false);
     }
+    #[cfg(test)]
+    pause_after_generation_check(path);
     let mut store = load_store(path);
     upsert_checkpoint(&mut store, checkpoint);
     save_store_with_generation(path, &store, my_generation)
+}
+
+#[cfg(test)]
+static AFTER_GENERATION_CHECK: Mutex<Option<(PathBuf, std::sync::Arc<std::sync::Barrier>)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn pause_after_generation_check(path: &Path) {
+    let hook = AFTER_GENERATION_CHECK
+        .lock()
+        .expect("generation check hook")
+        .clone();
+    if let Some((hook_path, barrier)) = hook {
+        if hook_path == path {
+            barrier.wait();
+            barrier.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn set_after_generation_check_barrier(
+    hook: Option<(PathBuf, std::sync::Arc<std::sync::Barrier>)>,
+) {
+    *AFTER_GENERATION_CHECK
+        .lock()
+        .expect("generation check hook") = hook;
 }
 
 pub fn generation_is_current(generation: &AtomicU64, my_generation: u64) -> bool {
@@ -503,6 +541,98 @@ mod tests {
                 .unwrap()
                 .to_string_lossy(),
             "fs-watch.json.7.tmp"
+        );
+    }
+
+    #[test]
+    fn generation_bump_cannot_interleave_between_check_and_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fs-watch.json");
+        let generation = std::sync::Arc::new(AtomicU64::new(1));
+        merge_save_checkpoint(
+            &path,
+            checkpoint("/photos/a", 1, None),
+            generation.as_ref(),
+            1,
+        )
+        .unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        set_after_generation_check_barrier(Some((path.clone(), barrier.clone())));
+
+        let path_old = path.clone();
+        let gen_old = generation.clone();
+        let old = std::thread::spawn(move || {
+            merge_save_checkpoint(
+                &path_old,
+                checkpoint("/photos/a", 11, None),
+                gen_old.as_ref(),
+                1,
+            )
+            .unwrap();
+        });
+
+        barrier.wait();
+        let gen_switch = generation.clone();
+        let switch =
+            std::thread::spawn(move || bump_generation_under_store_lock(gen_switch.as_ref()));
+        // The switch must wait until the in-flight save releases STORE_IO_LOCK.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        barrier.wait();
+        old.join().unwrap();
+        let new_generation = switch.join().unwrap();
+        assert_eq!(new_generation, 2);
+        set_after_generation_check_barrier(None);
+
+        merge_save_checkpoint(
+            &path,
+            checkpoint("/photos/b", 22, None),
+            generation.as_ref(),
+            2,
+        )
+        .unwrap();
+        let rolled = merge_save_checkpoint(
+            &path,
+            checkpoint("/photos/a", 99, None),
+            generation.as_ref(),
+            1,
+        )
+        .unwrap();
+        assert!(!rolled);
+
+        let loaded = load_store(&path);
+        assert_eq!(
+            checkpoint_for(&loaded, "/photos/a").unwrap().last_event_id,
+            11
+        );
+        assert_eq!(
+            checkpoint_for(&loaded, "/photos/b").unwrap().last_event_id,
+            22
+        );
+
+        // A→B→A: a later generation for A must keep the newer A checkpoint.
+        let gen_a2 = bump_generation_under_store_lock(generation.as_ref());
+        merge_save_checkpoint(
+            &path,
+            checkpoint("/photos/a", 33, None),
+            generation.as_ref(),
+            gen_a2,
+        )
+        .unwrap();
+        let stale = merge_save_checkpoint(
+            &path,
+            checkpoint("/photos/a", 11, None),
+            generation.as_ref(),
+            1,
+        )
+        .unwrap();
+        assert!(!stale);
+        assert_eq!(
+            checkpoint_for(&load_store(&path), "/photos/a")
+                .unwrap()
+                .last_event_id,
+            33
         );
     }
 
