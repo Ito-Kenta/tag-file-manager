@@ -13,8 +13,8 @@ use batch::{
 use flags::{classify_flags, EventClass, FLAG_ITEM_RENAMED};
 use persist::{
     checkpoint_for, decide_resume, default_store_path, event_id_after_scan_fallback,
-    is_app_internal_path, load_store, save_store, upsert_checkpoint, PersistClock, ResumeDecision,
-    WatchCheckpoint,
+    generation_is_current, is_app_internal_path, load_store, merge_save_checkpoint, PersistClock,
+    ResumeDecision, WatchCheckpoint,
 };
 use scan::{diff_snapshots, filter_under_root, path_is_under_root, snapshot_tree};
 use serde::Serialize;
@@ -59,6 +59,7 @@ pub struct FsWatchBatchDto {
     pub overflow: bool,
     pub rescan_required: bool,
     pub source: String,
+    pub generation: u64,
 }
 
 pub struct FsWatchState {
@@ -136,7 +137,7 @@ fn run_watch_loop(
     my_generation: u64,
 ) {
     let root_str = root.to_string_lossy().into_owned();
-    let mut store = load_store(&store_path);
+    let store = load_store(&store_path);
     let checkpoint = checkpoint_for(&store, &root_str).cloned();
     let device_uuid = current_device_uuid(&root);
     let current_id = platform_current_event_id();
@@ -192,6 +193,10 @@ fn run_watch_loop(
             snapshot_taken,
             last_event_id,
             "scan",
+            EmitGuard {
+                generation: generation.as_ref(),
+                my_generation,
+            },
         );
         if let Ok(next) = snapshot_tree(&root) {
             snapshot = next;
@@ -199,7 +204,6 @@ fn run_watch_loop(
         }
         persist_checkpoint(PersistRequest {
             store_path: &store_path,
-            store: &mut store,
             root: &root_str,
             last_event_id,
             device_uuid: device_uuid.clone(),
@@ -217,7 +221,6 @@ fn run_watch_loop(
         }
         persist_checkpoint(PersistRequest {
             store_path: &store_path,
-            store: &mut store,
             root: &root_str,
             last_event_id,
             device_uuid: device_uuid.clone(),
@@ -238,10 +241,13 @@ fn run_watch_loop(
                 &mut last_event_id,
                 &source,
                 false,
+                EmitGuard {
+                    generation: generation.as_ref(),
+                    my_generation,
+                },
             );
             persist_checkpoint(PersistRequest {
                 store_path: &store_path,
-                store: &mut store,
                 root: &root_str,
                 last_event_id,
                 device_uuid: device_uuid.clone(),
@@ -283,7 +289,18 @@ fn run_watch_loop(
 
         let now = now_ms(&started);
         if force_scan {
-            flush_and_emit(&app, &root, &mut batcher, &mut last_event_id, &source, true);
+            flush_and_emit(
+                &app,
+                &root,
+                &mut batcher,
+                &mut last_event_id,
+                &source,
+                true,
+                EmitGuard {
+                    generation: generation.as_ref(),
+                    my_generation,
+                },
+            );
             emit_scan_diff(
                 &app,
                 &root,
@@ -291,6 +308,10 @@ fn run_watch_loop(
                 snapshot_taken,
                 last_event_id,
                 "scan",
+                EmitGuard {
+                    generation: generation.as_ref(),
+                    my_generation,
+                },
             );
             if let Ok(next) = snapshot_tree(&root) {
                 snapshot = next;
@@ -298,7 +319,6 @@ fn run_watch_loop(
             }
             persist_checkpoint(PersistRequest {
                 store_path: &store_path,
-                store: &mut store,
                 root: &root_str,
                 last_event_id,
                 device_uuid: device_uuid.clone(),
@@ -319,6 +339,10 @@ fn run_watch_loop(
                 &mut last_event_id,
                 &source,
                 false,
+                EmitGuard {
+                    generation: generation.as_ref(),
+                    my_generation,
+                },
             );
             persist_clock.mark_event_id_dirty();
             if overflow {
@@ -330,7 +354,6 @@ fn run_watch_loop(
                 }
                 persist_checkpoint(PersistRequest {
                     store_path: &store_path,
-                    store: &mut store,
                     root: &root_str,
                     last_event_id,
                     device_uuid: device_uuid.clone(),
@@ -343,7 +366,6 @@ fn run_watch_loop(
             } else if persist_clock.should_save_event_id(now) {
                 persist_checkpoint(PersistRequest {
                     store_path: &store_path,
-                    store: &mut store,
                     root: &root_str,
                     last_event_id,
                     device_uuid: device_uuid.clone(),
@@ -360,7 +382,6 @@ fn run_watch_loop(
         } else if persist_clock.should_save_event_id(now) {
             persist_checkpoint(PersistRequest {
                 store_path: &store_path,
-                store: &mut store,
                 root: &root_str,
                 last_event_id,
                 device_uuid: device_uuid.clone(),
@@ -488,6 +509,11 @@ pub fn try_enqueue_events(
     }
 }
 
+struct EmitGuard<'a> {
+    generation: &'a AtomicU64,
+    my_generation: u64,
+}
+
 fn flush_and_emit(
     app: &AppHandle,
     root: &Path,
@@ -495,6 +521,7 @@ fn flush_and_emit(
     last_event_id: &mut u64,
     source: &str,
     rescan_required: bool,
+    guard: EmitGuard<'_>,
 ) -> bool {
     let Some(batch) = batcher.flush() else {
         return false;
@@ -502,7 +529,7 @@ fn flush_and_emit(
     if batch.last_event_id > *last_event_id {
         *last_event_id = batch.last_event_id;
     }
-    emit_batch(app, root, batch, source, rescan_required)
+    emit_batch(app, root, batch, source, rescan_required, guard)
 }
 
 fn emit_batch(
@@ -511,8 +538,12 @@ fn emit_batch(
     batch: FlushedBatch,
     source: &str,
     rescan_required: bool,
+    guard: EmitGuard<'_>,
 ) -> bool {
     if batch.changes.is_empty() && !batch.overflow && !rescan_required {
+        return false;
+    }
+    if !generation_is_current(guard.generation, guard.my_generation) {
         return false;
     }
     let overflow = batch.overflow;
@@ -526,7 +557,11 @@ fn emit_batch(
         overflow,
         rescan_required: rescan_required || overflow,
         source: source.to_string(),
+        generation: guard.my_generation,
     };
+    if !generation_is_current(guard.generation, guard.my_generation) {
+        return false;
+    }
     let _ = app.emit(FS_WATCH_EVENT, payload);
     overflow
 }
@@ -542,8 +577,12 @@ fn emit_scan_diff(
     snapshot_taken: bool,
     last_event_id: u64,
     source: &str,
+    guard: EmitGuard<'_>,
 ) {
     let Ok(current) = snapshot_tree(root) else {
+        if !generation_is_current(guard.generation, guard.my_generation) {
+            return;
+        }
         let payload = FsWatchBatchDto {
             root: root.to_string_lossy().into_owned(),
             changes: Vec::new(),
@@ -551,8 +590,11 @@ fn emit_scan_diff(
             overflow: true,
             rescan_required: true,
             source: source.to_string(),
+            generation: guard.my_generation,
         };
-        let _ = app.emit(FS_WATCH_EVENT, payload);
+        if generation_is_current(guard.generation, guard.my_generation) {
+            let _ = app.emit(FS_WATCH_EVENT, payload);
+        }
         return;
     };
 
@@ -570,6 +612,9 @@ fn emit_scan_diff(
     if changes.is_empty() && !overflow {
         return;
     }
+    if !generation_is_current(guard.generation, guard.my_generation) {
+        return;
+    }
     let payload = FsWatchBatchDto {
         root: root.to_string_lossy().into_owned(),
         changes: changes.into_iter().map(FsChangeDto::from).collect(),
@@ -577,13 +622,16 @@ fn emit_scan_diff(
         overflow,
         rescan_required: overflow,
         source: source.to_string(),
+        generation: guard.my_generation,
     };
+    if !generation_is_current(guard.generation, guard.my_generation) {
+        return;
+    }
     let _ = app.emit(FS_WATCH_EVENT, payload);
 }
 
 struct PersistRequest<'a> {
     store_path: &'a Path,
-    store: &'a mut persist::WatchStore,
     root: &'a str,
     last_event_id: u64,
     device_uuid: Option<String>,
@@ -594,11 +642,8 @@ struct PersistRequest<'a> {
 }
 
 fn persist_checkpoint(req: PersistRequest<'_>) {
-    if req.generation.load(Ordering::SeqCst) != req.my_generation {
-        return;
-    }
-    upsert_checkpoint(
-        req.store,
+    let _ = merge_save_checkpoint(
+        req.store_path,
         WatchCheckpoint {
             root: req.root.to_string(),
             last_event_id: req.last_event_id,
@@ -606,8 +651,9 @@ fn persist_checkpoint(req: PersistRequest<'_>) {
             snapshot: req.snapshot,
             snapshot_taken: req.snapshot_taken,
         },
+        req.generation,
+        req.my_generation,
     );
-    let _ = save_store(req.store_path, req.store);
 }
 
 fn now_ms(started: &Instant) -> u64 {
@@ -762,6 +808,27 @@ mod tests {
         assert!(try_enqueue_events(&tx, &overflow, Vec::new()));
         assert!(!try_enqueue_events(&tx, &overflow, Vec::new()));
         assert!(overflow.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stale_generation_cannot_emit_after_root_switch() {
+        let generation = AtomicU64::new(1);
+        assert!(generation_is_current(&generation, 1));
+        generation.store(2, Ordering::SeqCst);
+        assert!(!generation_is_current(&generation, 1));
+        generation.store(3, Ordering::SeqCst);
+        assert!(!generation_is_current(&generation, 1));
+        assert!(generation_is_current(&generation, 3));
+        let payload = FsWatchBatchDto {
+            root: "/photos/a".into(),
+            changes: Vec::new(),
+            last_event_id: 1,
+            overflow: false,
+            rescan_required: false,
+            source: "live".into(),
+            generation: 3,
+        };
+        assert_eq!(payload.generation, 3);
     }
 
     #[test]

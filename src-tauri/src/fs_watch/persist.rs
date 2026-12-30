@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static STORE_IO_LOCK: Mutex<()> = Mutex::new(());
 
 pub const MAX_STORED_ROOTS: usize = 8;
 pub const SNAPSHOT_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -125,7 +129,16 @@ pub fn load_store(path: &Path) -> WatchStore {
 }
 
 /// Compact JSON. Returns `Ok(false)` when the on-disk bytes already match.
+#[cfg(test)]
 pub fn save_store(path: &Path, store: &WatchStore) -> io::Result<bool> {
+    save_store_with_generation(path, store, 0)
+}
+
+fn save_store_with_generation(
+    path: &Path,
+    store: &WatchStore,
+    generation: u64,
+) -> io::Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -135,10 +148,40 @@ pub fn save_store(path: &Path, store: &WatchStore) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = tmp_path_for_generation(path, generation);
     fs::write(&tmp, raw)?;
     fs::rename(&tmp, path)?;
     Ok(true)
+}
+
+pub fn tmp_path_for_generation(path: &Path, generation: u64) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fs-watch.json".to_string());
+    path.with_file_name(format!("{name}.{generation}.tmp"))
+}
+
+/// Reload the store under a process-wide lock, replace only this root, then write.
+/// Generation is checked while the lock is held so a stale worker cannot restore
+/// an older snapshot of the whole file.
+pub fn merge_save_checkpoint(
+    path: &Path,
+    checkpoint: WatchCheckpoint,
+    generation: &AtomicU64,
+    my_generation: u64,
+) -> io::Result<bool> {
+    let _guard = STORE_IO_LOCK.lock().expect("fs-watch store lock");
+    if generation.load(Ordering::SeqCst) != my_generation {
+        return Ok(false);
+    }
+    let mut store = load_store(path);
+    upsert_checkpoint(&mut store, checkpoint);
+    save_store_with_generation(path, &store, my_generation)
+}
+
+pub fn generation_is_current(generation: &AtomicU64, my_generation: u64) -> bool {
+    generation.load(Ordering::SeqCst) == my_generation
 }
 
 pub fn checkpoint_for<'a>(store: &'a WatchStore, root: &str) -> Option<&'a WatchCheckpoint> {
@@ -397,6 +440,82 @@ mod tests {
         assert!(is_app_internal_path(&support));
         assert!(is_app_internal_path(&cache));
         assert!(!is_app_internal_path(Path::new("/photos/a.jpg")));
+    }
+
+    #[test]
+    fn concurrent_workers_keep_other_roots_when_merging_saves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fs-watch.json");
+        let path_a = path.clone();
+        let path_b = path.clone();
+        // Shared generation so both writes are current; merge must keep both roots.
+        let shared = std::sync::Arc::new(AtomicU64::new(2));
+        let shared_a = shared.clone();
+        let shared_b = shared.clone();
+        let t1 = std::thread::spawn(move || {
+            merge_save_checkpoint(
+                &path_a,
+                checkpoint("/photos/a", 11, None),
+                shared_a.as_ref(),
+                2,
+            )
+            .unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            merge_save_checkpoint(
+                &path_b,
+                checkpoint("/photos/b", 22, None),
+                shared_b.as_ref(),
+                2,
+            )
+            .unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let loaded = load_store(&path);
+        assert!(checkpoint_for(&loaded, "/photos/a").is_some());
+        assert!(checkpoint_for(&loaded, "/photos/b").is_some());
+    }
+
+    #[test]
+    fn stale_generation_does_not_rewrite_store_from_old_memory() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fs-watch.json");
+        let generation = AtomicU64::new(1);
+        merge_save_checkpoint(&path, checkpoint("/photos/a", 1, None), &generation, 1).unwrap();
+        generation.store(2, Ordering::SeqCst);
+        merge_save_checkpoint(&path, checkpoint("/photos/b", 2, None), &generation, 2).unwrap();
+        let wrote = merge_save_checkpoint(&path, checkpoint("/photos/a", 99, None), &generation, 1)
+            .unwrap();
+        assert!(!wrote);
+        let loaded = load_store(&path);
+        assert_eq!(
+            checkpoint_for(&loaded, "/photos/a").unwrap().last_event_id,
+            1
+        );
+        assert_eq!(
+            checkpoint_for(&loaded, "/photos/b").unwrap().last_event_id,
+            2
+        );
+        assert_eq!(
+            tmp_path_for_generation(&path, 7)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "fs-watch.json.7.tmp"
+        );
+    }
+
+    #[test]
+    fn generation_gate_blocks_old_emit_across_a_b_a_switches() {
+        let generation = AtomicU64::new(1);
+        assert!(generation_is_current(&generation, 1));
+        generation.store(2, Ordering::SeqCst);
+        assert!(!generation_is_current(&generation, 1));
+        generation.store(3, Ordering::SeqCst);
+        assert!(!generation_is_current(&generation, 1));
+        assert!(!generation_is_current(&generation, 2));
+        assert!(generation_is_current(&generation, 3));
     }
 
     #[test]
