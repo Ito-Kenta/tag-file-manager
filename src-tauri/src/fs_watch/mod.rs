@@ -106,13 +106,14 @@ pub fn on_root_selected(app: &AppHandle, root: &Path) {
 }
 
 fn start_watching(app: AppHandle, state: &FsWatchState, root: PathBuf) {
-    // Lock order: runtime → STORE_IO_LOCK. Never take runtime while holding STORE_IO_LOCK.
     let mut runtime = state.inner.lock().expect("fs watch lock");
     stop_runtime(&mut runtime);
 
     let store_path = runtime.store_path.clone();
     let generation = runtime.generation.clone();
-    let my_generation = persist::bump_generation_under_store_lock(generation.as_ref());
+    // Generation bumps do not take STORE_IO_LOCK, so a root switch never waits
+    // for an in-flight save. Saves take STORE_IO_LOCK and then re-check generation.
+    let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (stop_tx, stop_rx) = mpsc::channel();
     runtime.stop = Some(stop_tx);
     runtime.worker = Some(thread::spawn(move || {

@@ -162,18 +162,10 @@ pub fn tmp_path_for_generation(path: &Path, generation: u64) -> PathBuf {
     path.with_file_name(format!("{name}.{generation}.tmp"))
 }
 
-/// Lock order is always `runtime` → `STORE_IO_LOCK`.
-/// `start_watching` holds the runtime mutex, then calls this to bump generation.
-/// Workers take only `STORE_IO_LOCK` while saving, never the runtime mutex.
-pub fn bump_generation_under_store_lock(generation: &AtomicU64) -> u64 {
-    let _guard = STORE_IO_LOCK.lock().expect("fs-watch store lock");
-    generation.fetch_add(1, Ordering::SeqCst) + 1
-}
-
-/// Reload the store under a process-wide lock, replace only this root, then write.
-/// Generation is checked while the lock is held so a stale worker cannot restore
-/// an older snapshot of the whole file. Generation bumps also take this lock,
-/// so a switch cannot land between the check and the write.
+/// Reload the store under `STORE_IO_LOCK`, replace only this root, then write.
+/// Generation is checked after the lock is taken. A root switch may bump the
+/// generation without taking this lock; a save that already passed the check
+/// finishes first, and the newer generation writes afterwards.
 pub fn merge_save_checkpoint(
     path: &Path,
     checkpoint: WatchCheckpoint,
@@ -545,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_bump_cannot_interleave_between_check_and_write() {
+    fn generation_bump_does_not_wait_for_in_flight_save() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("fs-watch.json");
         let generation = std::sync::Arc::new(AtomicU64::new(1));
@@ -572,34 +564,31 @@ mod tests {
             .unwrap();
         });
 
+        // Old save holds STORE_IO_LOCK after the generation check.
         barrier.wait();
-        let gen_switch = generation.clone();
-        let switch =
-            std::thread::spawn(move || bump_generation_under_store_lock(gen_switch.as_ref()));
-        // The switch must wait until the in-flight save releases STORE_IO_LOCK.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        let bumped = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(bumped, 2);
+        assert_eq!(generation.load(Ordering::SeqCst), 2);
         barrier.wait();
         old.join().unwrap();
-        let new_generation = switch.join().unwrap();
-        assert_eq!(new_generation, 2);
         set_after_generation_check_barrier(None);
 
-        merge_save_checkpoint(
+        // The in-flight old save finished first; the newer generation then writes.
+        assert!(merge_save_checkpoint(
             &path,
             checkpoint("/photos/b", 22, None),
             generation.as_ref(),
             2,
         )
-        .unwrap();
-        let rolled = merge_save_checkpoint(
+        .unwrap());
+        let stale = merge_save_checkpoint(
             &path,
             checkpoint("/photos/a", 99, None),
             generation.as_ref(),
             1,
         )
         .unwrap();
-        assert!(!rolled);
+        assert!(!stale);
 
         let loaded = load_store(&path);
         assert_eq!(
@@ -611,23 +600,23 @@ mod tests {
             22
         );
 
-        // A→B→A: a later generation for A must keep the newer A checkpoint.
-        let gen_a2 = bump_generation_under_store_lock(generation.as_ref());
-        merge_save_checkpoint(
+        // A→B→A: a later generation for A keeps the newer A checkpoint.
+        let gen_a2 = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(merge_save_checkpoint(
             &path,
             checkpoint("/photos/a", 33, None),
             generation.as_ref(),
             gen_a2,
         )
-        .unwrap();
-        let stale = merge_save_checkpoint(
+        .unwrap());
+        let stale_a = merge_save_checkpoint(
             &path,
             checkpoint("/photos/a", 11, None),
             generation.as_ref(),
             1,
         )
         .unwrap();
-        assert!(!stale);
+        assert!(!stale_a);
         assert_eq!(
             checkpoint_for(&load_store(&path), "/photos/a")
                 .unwrap()
