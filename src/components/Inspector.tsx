@@ -93,6 +93,7 @@ function MetadataEditor({ path }: { path: string }) {
   const aliveRef = useRef(true);
   const readyRef = useRef(false);
   const committedSourceUrlRef = useRef("");
+  const urlCommitGenerationRef = useRef(0);
   const saveChain = useRef(Promise.resolve());
   const persistRef = useRef<(next: MetadataDraft, sourceUrl?: string) => Promise<void>>(
     async () => undefined,
@@ -164,11 +165,17 @@ function MetadataEditor({ path }: { path: string }) {
     }
   }
 
-  function persist(next: MetadataDraft, sourceUrl = committedSourceUrlRef.current) {
+  function persist(next: MetadataDraft, sourceUrl?: string) {
     if (!readyRef.current) {
       return Promise.resolve();
     }
-    rememberCommittedSourceUrl(sourceUrl);
+    const urlCommit = sourceUrl !== undefined;
+    let generation = urlCommitGenerationRef.current;
+    if (urlCommit) {
+      generation = urlCommitGenerationRef.current + 1;
+      urlCommitGenerationRef.current = generation;
+      rememberCommittedSourceUrl(sourceUrl);
+    }
     saveChain.current = saveChain.current
       .catch(() => undefined)
       .then(async () => {
@@ -188,6 +195,12 @@ function MetadataEditor({ path }: { path: string }) {
           setAllTags(await listAllTags());
           setError(null);
         } catch (cause) {
+          if (
+            urlCommit &&
+            generation === urlCommitGenerationRef.current
+          ) {
+            rememberCommittedSourceUrl(savedRef.current.sourceUrl);
+          }
           if (aliveRef.current) {
             setError(metadataErrorMessage(cause));
           }
@@ -313,7 +326,6 @@ function MetadataEditor({ path }: { path: string }) {
       if (savedRef.current.sourceUrl || committedSourceUrlRef.current) {
         const next = { ...draftRef.current, sourceUrl: "" };
         rememberDraft(next);
-        rememberCommittedSourceUrl("");
         void persist(next, "");
       }
       return;
@@ -326,7 +338,6 @@ function MetadataEditor({ path }: { path: string }) {
     if (value !== committedSourceUrlRef.current) {
       const next = { ...draftRef.current, sourceUrl: value };
       rememberDraft(next);
-      rememberCommittedSourceUrl(value);
       void persist(next, value);
     }
   }

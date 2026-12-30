@@ -105,5 +105,11 @@ describe("metadata errors", () => {
         message: "選択したフォルダの外は開けません",
       }),
     ).toBe("選択したフォルダの外のファイルにはメタ情報を保存できません。");
+    expect(
+      metadataErrorMessage({
+        code: "io",
+        message: "この参照元URLは保存できません",
+      }),
+    ).toBe("この参照元URLは保存できません");
   });
 });

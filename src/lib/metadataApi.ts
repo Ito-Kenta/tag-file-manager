@@ -107,9 +107,6 @@ export function metadataErrorMessage(error: unknown): string {
     if (error.message.includes("メタ情報DBを開けません")) {
       return "メタ情報のデータベースを開けませんでした。";
     }
-    if (error.message.includes("参照元URL")) {
-      return "参照元URLは http または https のみ保存できます。";
-    }
     return error.message || "メタ情報の処理に失敗しました。";
   }
   if (error instanceof Error && error.message) {

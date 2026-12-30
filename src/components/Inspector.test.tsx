@@ -503,6 +503,139 @@ describe("Inspector metadata editor", () => {
     );
   });
 
+  it("rolls back a rejected URL so later rating and notes saves succeed", async () => {
+    const user = userEvent.setup();
+    const stored: {
+      tags: string[];
+      notes: string | null;
+      rating: number | null;
+      sourceUrl: string | null;
+    } = {
+      tags: ["旅行"],
+      notes: "既存メモ",
+      rating: 3,
+      sourceUrl: "https://example.com/a",
+    };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata(stored);
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      if (command === "set_file_metadata") {
+        if (args?.sourceUrl === "https://example.com/bad") {
+          throw { code: "io", message: "この参照元URLは保存できません" };
+        }
+        stored.tags = (args?.tags as string[]) ?? stored.tags;
+        stored.notes = (args?.notes as string | null) ?? null;
+        stored.rating = (args?.rating as number | null) ?? null;
+        stored.sourceUrl = (args?.sourceUrl as string | null) ?? null;
+        return metadata(stored);
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/bad");
+    await user.tab();
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "この参照元URLは保存できません",
+    );
+    await user.click(screen.getByLabelText("2つ星"));
+    await waitFor(() => {
+      expect(stored.rating).toBe(2);
+      expect(stored.sourceUrl).toBe("https://example.com/a");
+    });
+    const notes = screen.getByLabelText("ノート");
+    await user.clear(notes);
+    await user.type(notes, "失敗後のメモ");
+    await waitFor(
+      () => {
+        expect(stored.notes).toBe("失敗後のメモ");
+        expect(stored.sourceUrl).toBe("https://example.com/a");
+      },
+      { timeout: NOTES_AUTOSAVE_MS + 1500 },
+    );
+  });
+
+  it("keeps a newer URL committed while a rejected URL save is in flight", async () => {
+    const user = userEvent.setup();
+    let releaseFirst: (() => void) | undefined;
+    const stored: {
+      tags: string[];
+      notes: string | null;
+      rating: number | null;
+      sourceUrl: string | null;
+    } = {
+      tags: ["旅行"],
+      notes: "既存メモ",
+      rating: 3,
+      sourceUrl: "https://example.com/a",
+    };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata(stored);
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      if (command === "set_file_metadata") {
+        if (args?.sourceUrl === "https://example.com/bad") {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          throw { code: "io", message: "この参照元URLは保存できません" };
+        }
+        stored.sourceUrl = (args?.sourceUrl as string | null) ?? null;
+        stored.rating = (args?.rating as number | null) ?? null;
+        stored.notes = (args?.notes as string | null) ?? null;
+        stored.tags = (args?.tags as string[]) ?? stored.tags;
+        return metadata(stored);
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/bad");
+    await user.tab();
+    await waitFor(() => {
+      expect(releaseFirst).toBeTypeOf("function");
+    });
+    await user.clear(url);
+    await user.type(url, "https://example.com/newer");
+    await user.tab();
+    releaseFirst?.();
+    await waitFor(() => {
+      expect(stored.sourceUrl).toBe("https://example.com/newer");
+    });
+    await user.click(screen.getByLabelText("4つ星"));
+    await waitFor(() => {
+      expect(stored.rating).toBe(4);
+      expect(stored.sourceUrl).toBe("https://example.com/newer");
+    });
+  });
+
+  it("saves a committed URL with exactly one backend call", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/once");
+    await user.tab();
+    await waitFor(() => {
+      expect(
+        invoke.mock.calls.filter((call) => call[0] === "set_file_metadata"),
+      ).toHaveLength(1);
+    });
+    expect(invoke).toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ sourceUrl: "https://example.com/once" }),
+    );
+  });
+
   it("shows a readable error when saving fails", async () => {
     const user = userEvent.setup();
     invoke.mockImplementation(async (command: string) => {
