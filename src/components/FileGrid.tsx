@@ -1,25 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import type { DirEntry } from "../lib/types";
 import { kindLabel } from "../lib/fileKind";
+import { cardHeight, gridColumnCount } from "../lib/layout";
+import { mediaSrc } from "../lib/mediaSrc";
 import { FileIcon } from "./FileIcon";
 
 type Props = {
   entries: DirEntry[];
   selectedPath: string | null;
   thumbnails: Record<string, string>;
+  thumbSize: number;
   onSelect: (entry: DirEntry) => void;
   onOpen: (entry: DirEntry) => void;
   onVisibleEntries: (entries: DirEntry[]) => void;
 };
 
-const CARD_HEIGHT = 188;
-
 export function FileGrid({
   entries,
   selectedPath,
   thumbnails,
+  thumbSize,
   onSelect,
   onOpen,
   onVisibleEntries,
@@ -41,17 +42,22 @@ export function FileGrid({
     return () => observer.disconnect();
   }, []);
 
-  const columns = Math.max(1, Math.floor((width - 32) / 160));
+  const columns = gridColumnCount(width, thumbSize);
   const rows = Math.ceil(entries.length / columns);
+  const rowHeight = cardHeight(thumbSize);
 
   // TanStack Virtual returns unmemoizable functions; the grid still virtualizes correctly.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
     count: rows,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => CARD_HEIGHT,
+    estimateSize: () => rowHeight,
     overscan: 4,
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [rowHeight, columns, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
 
@@ -88,22 +94,29 @@ export function FileGrid({
                 top: 0,
                 left: 0,
                 width: "100%",
+                height: rowHeight,
                 transform: `translateY(${row.start}px)`,
                 gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
               }}
             >
               {rowEntries.map((entry) => {
                 const thumb = thumbnails[entry.path];
+                const selected = selectedPath === entry.path;
                 return (
                   <button
                     key={entry.path}
-                    className={`card ${selectedPath === entry.path ? "selected" : ""}`}
+                    className={`card ${selected ? "selected" : ""}`}
                     onClick={() => onSelect(entry)}
                     onDoubleClick={() => onOpen(entry)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        onOpen(entry);
+                      }
+                    }}
                   >
-                    <div className="thumb">
+                    <div className="thumb" style={{ height: thumbSize }}>
                       {thumb ? (
-                        <img src={convertFileSrc(thumb)} alt="" />
+                        <img src={mediaSrc(thumb)} alt="" />
                       ) : (
                         <FileIcon
                           kind={entry.kind}

@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import type { DirEntry } from "../lib/types";
+import { mediaSrc } from "../lib/mediaSrc";
 
 type Props = {
   entry: DirEntry;
+  src?: string;
   onClose: () => void;
 };
 
-export function PreviewOverlay({ entry, onClose }: Props) {
+export function PreviewOverlay({ entry, src, onClose }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const [current, setCurrent] = useState(0);
   const [videoError, setVideoError] = useState(false);
-  const src = convertFileSrc(entry.path, "media");
+  const mediaUrl = src ?? mediaSrc(entry.path, "media");
+  const showVideoControls = entry.kind === "video" && !videoError;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -59,16 +61,19 @@ export function PreviewOverlay({ entry, onClose }: Props) {
       </div>
       <div className="preview-stage">
         {entry.kind === "image" ? (
-          <img src={src} alt={entry.name} />
+          <img className="preview-media" src={mediaUrl} alt={entry.name} />
         ) : videoError ? (
           <div className="preview-error">
             この動画は再生できません。H.264 または HEVC の MP4 / MOV
             のみ再生できます。ほかのファイルの閲覧はそのまま続けられます。
           </div>
+        ) : src ? (
+          <img className="preview-media" src={src} alt={entry.name} />
         ) : (
           <video
             ref={videoRef}
-            src={src}
+            className="preview-media"
+            src={mediaUrl}
             preload="metadata"
             onPlay={() => setPlaying(true)}
             onPause={() => setPlaying(false)}
@@ -80,7 +85,7 @@ export function PreviewOverlay({ entry, onClose }: Props) {
           />
         )}
       </div>
-      {entry.kind === "video" && !videoError && (
+      {showVideoControls && (
         <div className="preview-controls">
           <button className="btn" onClick={togglePlay}>
             {playing ? "一時停止" : "再生"}
