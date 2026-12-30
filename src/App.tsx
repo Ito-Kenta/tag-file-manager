@@ -185,7 +185,6 @@ export default function App() {
     const loadId = loadIdRef.current;
     const refreshId = refreshIdRef.current + 1;
     refreshIdRef.current = refreshId;
-    const scrollTop = scrollTopRef.current;
     try {
       const listing = await invoke<ListDirectoryResponse>("list_folder", {
         path,
@@ -198,10 +197,14 @@ export default function App() {
         return;
       }
       const entryPaths = listing.entries.map((entry) => entry.path);
+      const scrollTop = scrollTopRef.current;
       setCurrentPath(listing.path);
       setEntries(listing.entries);
       setSelectedPath(keepSelectionAfterReload(nextSelectedPath, entryPaths));
       setThumbnails((current) => keepThumbnailsForEntries(current, entryPaths));
+      requestedRef.current = new Set(
+        [...requestedRef.current].filter((requested) => entryPaths.includes(requested)),
+      );
       setRestoreScrollTop(scrollTop);
       const mediaPaths = listing.entries
         .filter((entry) => entry.kind === "image" || entry.kind === "video")

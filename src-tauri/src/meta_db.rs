@@ -239,23 +239,27 @@ pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecor
 }
 
 /// Bound rows whose `last_path` is exactly `prefix` or a descendant of it.
-/// Filtering happens in Rust so `%` / `_` in file names cannot widen a LIKE match.
+/// Uses `idx_files_last_path` with a range scan instead of reading every row.
+/// `/` is the child separator and `0` is the next ASCII byte, so
+/// `prefix/…` is exactly `[prefix/, prefix0)`.
+pub fn bound_under_range(prefix: &str) -> (String, String, String) {
+    let prefix = prefix.trim_end_matches('/').to_string();
+    let lower = format!("{prefix}/");
+    let upper = format!("{prefix}0");
+    (prefix, lower, upper)
+}
+
 pub fn find_bound_under_tx(conn: &Connection, prefix: &str) -> Result<Vec<FileRecord>, AppError> {
-    let prefix = prefix.trim_end_matches('/');
-    let child_prefix = format!("{prefix}/");
-    let rows = query_records(
+    let (exact, lower, upper) = bound_under_range(prefix);
+    query_records(
         conn,
-        &format!("SELECT {FILE_COLUMNS} FROM files WHERE last_path IS NOT NULL"),
-        [],
-    )?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            row.last_path
-                .as_deref()
-                .is_some_and(|path| path == prefix || path.starts_with(&child_prefix))
-        })
-        .collect())
+        &format!(
+            "SELECT {FILE_COLUMNS} FROM files
+             WHERE last_path = ?1
+                OR (last_path >= ?2 AND last_path < ?3)"
+        ),
+        params![exact, lower, upper],
+    )
 }
 
 pub fn find_by_volume_file_tx(
@@ -773,6 +777,80 @@ mod tests {
         assert!(err.is_err());
         let found = db.find_by_path("/tmp/a").unwrap();
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn bound_under_range_uses_last_path_index() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let db = MetaDb::open(&path).unwrap();
+        let (exact, lower, upper) = bound_under_range("/lib/album");
+        assert_eq!(exact, "/lib/album");
+        assert_eq!(lower, "/lib/album/");
+        assert_eq!(upper, "/lib/album0");
+
+        let plan = db
+            .with_read(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT id FROM files
+                         WHERE last_path = ?1
+                            OR (last_path >= ?2 AND last_path < ?3)",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![exact, lower, upper], |row| row.get::<_, String>(3))
+                    .map_err(db_err)?;
+                let mut details = Vec::new();
+                for row in rows {
+                    details.push(row.map_err(db_err)?);
+                }
+                Ok(details)
+            })
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("idx_files_last_path"),
+            "expected last_path index, got {joined}"
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("scan files"),
+            "range lookup should not scan the files table: {joined}"
+        );
+    }
+
+    #[test]
+    fn bound_under_range_does_not_match_sibling_prefixes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            for last_path in [
+                "/lib/album",
+                "/lib/album/a.jpg",
+                "/lib/album2/b.jpg",
+                "/lib/alb",
+            ] {
+                tx.execute(
+                    "INSERT INTO files(last_path, size, created_at_ms, updated_at_ms)
+                     VALUES (?1, 1, 1, 1)",
+                    params![last_path],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rows = db
+            .with_read(|conn| find_bound_under_tx(conn, "/lib/album"))
+            .unwrap();
+        let mut paths: Vec<_> = rows.into_iter().filter_map(|row| row.last_path).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec!["/lib/album".to_string(), "/lib/album/a.jpg".to_string()]
+        );
     }
 
     #[test]

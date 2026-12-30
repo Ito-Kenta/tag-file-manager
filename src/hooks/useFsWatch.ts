@@ -7,7 +7,7 @@ import {
   markReloadFired,
   nextWatchGeneration,
   noteReloadEvent,
-  renamedSelection,
+  pendingSelectionForBatch,
   shouldIgnoreWatchGeneration,
   type FsWatchBatch,
 } from "../lib/fsWatch";
@@ -91,7 +91,13 @@ export function useFsWatch({
       if (!folder || !folderNeedsReload(folder, batch)) {
         return;
       }
-      scheduleReload(renamedSelection(selectedPathRef.current, batch));
+      scheduleReload(
+        pendingSelectionForBatch(
+          pendingSelectionRef.current,
+          selectedPathRef.current,
+          batch,
+        ),
+      );
     }).then((fn) => {
       if (cancelled) {
         fn();

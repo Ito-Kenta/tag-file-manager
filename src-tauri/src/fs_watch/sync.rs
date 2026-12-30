@@ -214,6 +214,10 @@ fn reconcile_root(
     let snapshot = snapshot_tree(&root_path).unwrap_or_default();
     let existing: BTreeSet<String> = snapshot.iter().map(|entry| entry.path.clone()).collect();
     let bound = store.bound_under(&root_path.to_string_lossy())?;
+    let snapshot_by_path: std::collections::HashMap<&str, &super::scan::SnapshotEntry> = snapshot
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
     let mut changed = BTreeSet::new();
     let mut missing_file_ids = BTreeSet::new();
 
@@ -222,6 +226,12 @@ fn reconcile_root(
             continue;
         };
         if existing.contains(last_path) || Path::new(last_path).symlink_metadata().is_ok() {
+            if snapshot_by_path
+                .get(last_path)
+                .is_some_and(|entry| snapshot_stat_matches(row, entry))
+            {
+                continue;
+            }
             for path in store.follow_existing_at(Path::new(last_path))? {
                 changed.insert(path);
             }
@@ -256,6 +266,17 @@ fn reconcile_root(
     }
 
     Ok(changed.into_iter().collect())
+}
+
+pub fn snapshot_stat_matches(
+    row: &crate::meta_db::FileRecord,
+    entry: &super::scan::SnapshotEntry,
+) -> bool {
+    !entry.is_dir
+        && row.size == entry.size
+        && row.modified_ms == entry.modified_ms
+        && row.file_id.is_some()
+        && row.file_id == entry.inode
 }
 
 pub fn metadata_changed_payload(paths: &[String]) -> Vec<String> {
@@ -475,6 +496,66 @@ mod tests {
         assert_eq!(stored.tags, saved.tags);
         assert_eq!(stored.notes.as_deref(), Some("note"));
         assert_eq!(stored.rating, Some(4));
+    }
+
+    #[test]
+    fn overflow_skips_fingerprint_when_stat_matches() {
+        let (dir, store) = store();
+        let file = dir.path().join("keep.jpg");
+        fs::write(&file, b"same-bytes").unwrap();
+        store
+            .set_metadata(&file, vec!["keep".into()], None, Some(2), None)
+            .unwrap();
+        crate::metadata::FOLLOW_FINGERPRINT_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        apply_watch_batch(
+            &store,
+            &WatchSyncBatch {
+                root: dir.path().to_string_lossy().into_owned(),
+                changes: Vec::new(),
+                overflow: true,
+                rescan_required: true,
+                generation: 2,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::metadata::FOLLOW_FINGERPRINT_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            store.get_metadata(&file).unwrap().tags,
+            vec!["keep".to_string()]
+        );
+    }
+
+    #[test]
+    fn snapshot_stat_match_requires_size_mtime_and_inode() {
+        let row = crate::meta_db::FileRecord {
+            id: 1,
+            last_path: Some("/lib/a.jpg".into()),
+            origin_path: Some("/lib/a.jpg".into()),
+            file_id: Some(10),
+            volume_id: Some("vol".into()),
+            size: 4,
+            modified_ms: Some(20),
+            birth_ns: Some(1),
+            partial_hash: Some("abc".into()),
+            full_hash: None,
+            updated_at_ms: 1,
+        };
+        let entry = super::super::scan::SnapshotEntry {
+            path: "/lib/a.jpg".into(),
+            inode: Some(10),
+            size: 4,
+            modified_ms: Some(20),
+            is_dir: false,
+        };
+        assert!(snapshot_stat_matches(&row, &entry));
+        let mut changed = entry.clone();
+        changed.size = 5;
+        assert!(!snapshot_stat_matches(&row, &changed));
     }
 
     #[test]

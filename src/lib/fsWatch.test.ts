@@ -4,6 +4,7 @@ import {
   folderNeedsReload,
   keepSelectionAfterReload,
   keepThumbnailsForEntries,
+  pendingSelectionForBatch,
   markReloadFired,
   nextWatchGeneration,
   noteReloadEvent,
@@ -134,6 +135,36 @@ describe("selection and thumbnails", () => {
       "/lib/a.jpg",
     );
     expect(keepSelectionAfterReload("/lib/gone.jpg", ["/lib/a.jpg"])).toBeNull();
+  });
+
+  it("follows a rename across debounced batches", () => {
+    const first = batch({
+      changes: [
+        {
+          path: "/lib/mid.jpg",
+          kind: "moved",
+          fromPath: "/lib/old.jpg",
+          inode: 9,
+          isDir: false,
+        },
+      ],
+    });
+    const second = batch({
+      changes: [
+        {
+          path: "/lib/new.jpg",
+          kind: "moved",
+          fromPath: "/lib/mid.jpg",
+          inode: 9,
+          isDir: false,
+        },
+      ],
+    });
+    const pending = pendingSelectionForBatch(null, "/lib/old.jpg", first);
+    expect(pending).toBe("/lib/mid.jpg");
+    expect(pendingSelectionForBatch(pending, "/lib/old.jpg", second)).toBe(
+      "/lib/new.jpg",
+    );
   });
 
   it("follows a renamed selection to the new path", () => {

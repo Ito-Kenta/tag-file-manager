@@ -75,6 +75,14 @@ export function folderNeedsReload(currentPath: string, batch: FsWatchBatch): boo
   });
 }
 
+export function pendingSelectionForBatch(
+  pendingSelection: string | null,
+  selectedPath: string | null,
+  batch: FsWatchBatch,
+): string | null {
+  return renamedSelection(pendingSelection ?? selectedPath, batch);
+}
+
 export function renamedSelection(
   selectedPath: string | null,
   batch: FsWatchBatch,

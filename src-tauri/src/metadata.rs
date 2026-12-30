@@ -5,6 +5,10 @@ use crate::fingerprint::{
 };
 
 const MAX_CANDIDATES: usize = 10;
+
+#[cfg(test)]
+pub static FOLLOW_FINGERPRINT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 use crate::meta_db::{
     find_bound_under_tx, find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
     find_missing_by_partial_hash_tx, list_all_tags, mark_missing, normalize_source_url,
@@ -199,6 +203,8 @@ impl MetadataStore {
             return Ok(Vec::new());
         }
 
+        #[cfg(test)]
+        FOLLOW_FINGERPRINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let fingerprint = match compute_fingerprint(path) {
             Ok(fingerprint) => fingerprint,
             Err(_) => return Ok(Vec::new()),
@@ -277,6 +283,13 @@ impl MetadataStore {
         db.with_read(|conn| find_bound_under_tx(conn, prefix.as_ref()))
     }
 
+    pub fn bound_at(&self, path: &str) -> Result<Option<FileRecord>, AppError> {
+        let path = normalize_watch_path(Path::new(path));
+        let path = path.to_string_lossy();
+        let db = self.db.lock().expect("metadata db lock");
+        db.with_read(|conn| find_by_path_tx(conn, path.as_ref()))
+    }
+
     pub fn mark_absent_path(&self, path: &str, is_dir: bool) -> Result<Vec<String>, AppError> {
         let normalized = normalize_watch_path(Path::new(path));
         let normalized = normalized.to_string_lossy().into_owned();
@@ -286,10 +299,10 @@ impl MetadataStore {
         let rows = if is_dir {
             self.bound_under(&normalized)?
         } else {
-            self.bound_under(&normalized)?
-                .into_iter()
-                .filter(|row| row.last_path.as_deref() == Some(normalized.as_str()))
-                .collect()
+            match self.bound_at(&normalized)? {
+                Some(row) => vec![row],
+                None => Vec::new(),
+            }
         };
         let mut changed = Vec::new();
         for row in rows {
