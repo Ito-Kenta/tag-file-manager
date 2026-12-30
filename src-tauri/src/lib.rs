@@ -5,6 +5,7 @@ mod error;
 mod file_kind;
 mod fingerprint;
 mod folder;
+mod fs_watch;
 mod media;
 mod meta_commands;
 mod meta_db;
@@ -79,6 +80,7 @@ pub fn run() {
             app.asset_protocol_scope()
                 .allow_directory(&state.cache_dir, true)?;
             app.manage(state);
+            fs_watch::install(app.handle())?;
             metadata::install(app);
             Ok(())
         })
