@@ -7,23 +7,28 @@ mod scan;
 
 use crate::folder::canonicalize_existing;
 use batch::{
-    kind_from_item_flags, pair_renames, EventBatcher, FlushedBatch, FsChangeDto, RenameHint,
+    kind_from_item_flags, EventBatcher, FlushedBatch, FsChangeDto, PendingChange, RenameHint,
     DEFAULT_MAX_PATHS,
 };
 use flags::{classify_flags, EventClass, FLAG_ITEM_RENAMED};
 use persist::{
-    checkpoint_for, decide_resume, default_store_path, load_store, save_store, upsert_checkpoint,
-    ResumeDecision, WatchCheckpoint,
+    checkpoint_for, decide_resume, default_store_path, event_id_after_scan_fallback,
+    is_app_internal_path, load_store, save_store, upsert_checkpoint, PersistClock, ResumeDecision,
+    WatchCheckpoint,
 };
 use scan::{diff_snapshots, filter_under_root, path_is_under_root, snapshot_tree};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
+
+pub const EVENT_QUEUE_CAP: usize = 128;
 
 /// Tauri event name. The frontend card will subscribe; this module only emits.
 pub const FS_WATCH_EVENT: &str = "fs-watch-changes";
@@ -64,6 +69,7 @@ struct WatchRuntime {
     store_path: PathBuf,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl FsWatchState {
@@ -73,6 +79,7 @@ impl FsWatchState {
                 store_path: default_store_path(),
                 stop: None,
                 worker: None,
+                generation: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -102,23 +109,32 @@ fn start_watching(app: AppHandle, state: &FsWatchState, root: PathBuf) {
     stop_runtime(&mut runtime);
 
     let store_path = runtime.store_path.clone();
+    let generation = runtime.generation.clone();
+    let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (stop_tx, stop_rx) = mpsc::channel();
     runtime.stop = Some(stop_tx);
     runtime.worker = Some(thread::spawn(move || {
-        run_watch_loop(app, root, store_path, stop_rx);
+        run_watch_loop(app, root, store_path, stop_rx, generation, my_generation);
     }));
 }
 
+/// Ask the previous watcher to stop and return immediately. Joining would
+/// stall the UI thread for as long as the old worker takes to exit.
 fn stop_runtime(runtime: &mut WatchRuntime) {
     if let Some(stop) = runtime.stop.take() {
         let _ = stop.send(());
     }
-    if let Some(worker) = runtime.worker.take() {
-        let _ = worker.join();
-    }
+    let _ = runtime.worker.take();
 }
 
-fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: mpsc::Receiver<()>) {
+fn run_watch_loop(
+    app: AppHandle,
+    root: PathBuf,
+    store_path: PathBuf,
+    stop_rx: mpsc::Receiver<()>,
+    generation: Arc<AtomicU64>,
+    my_generation: u64,
+) {
     let root_str = root.to_string_lossy().into_owned();
     let mut store = load_store(&store_path);
     let checkpoint = checkpoint_for(&store, &root_str).cloned();
@@ -133,15 +149,28 @@ fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: m
         history_ok,
     );
 
-    let (event_tx, event_rx) = mpsc::channel::<Vec<RawFsEvent>>();
-    let session = start_platform_session(&root, since_when_for(&decision), event_tx);
+    let (event_tx, event_rx) = mpsc::sync_channel::<Vec<RawFsEvent>>(EVENT_QUEUE_CAP);
+    let queue_overflow = Arc::new(AtomicBool::new(false));
+    let session = start_platform_session(
+        &root,
+        since_when_for(&decision),
+        event_tx,
+        queue_overflow.clone(),
+    );
 
     let mut snapshot = checkpoint
         .as_ref()
         .map(|c| c.snapshot.clone())
         .unwrap_or_default();
+    let mut snapshot_taken = checkpoint
+        .as_ref()
+        .map(|c| c.snapshot_taken)
+        .unwrap_or(false);
     let mut last_event_id = checkpoint.as_ref().map(|c| c.last_event_id).unwrap_or(0);
-    if !persist::event_id_is_usable(last_event_id) {
+    let scan_fallback = matches!(decision, ResumeDecision::ScanFallback { .. }) || session.is_err();
+    if scan_fallback {
+        last_event_id = event_id_after_scan_fallback(current_id);
+    } else if !persist::event_id_is_usable(last_event_id) {
         if let Some(current) = current_id {
             last_event_id = current;
         }
@@ -150,29 +179,54 @@ fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: m
     let mut batcher = EventBatcher::new();
     let mut source = "live".to_string();
     let mut awaiting_history = matches!(decision, ResumeDecision::ReplayHistory { .. });
-    let mut force_scan =
-        matches!(decision, ResumeDecision::ScanFallback { .. }) || session.is_err();
+    let mut force_scan = scan_fallback;
     let started = Instant::now();
-
-    if session.is_err() {
-        force_scan = true;
-    }
+    let mut persist_clock = PersistClock::new(0);
 
     if force_scan {
         source = "scan".to_string();
-        emit_scan_diff(&app, &root, &snapshot, last_event_id, "scan");
+        emit_scan_diff(
+            &app,
+            &root,
+            &snapshot,
+            snapshot_taken,
+            last_event_id,
+            "scan",
+        );
         if let Ok(next) = snapshot_tree(&root) {
             snapshot = next;
+            snapshot_taken = true;
         }
-        persist_progress(
-            &store_path,
-            &mut store,
-            &root_str,
+        persist_checkpoint(PersistRequest {
+            store_path: &store_path,
+            store: &mut store,
+            root: &root_str,
             last_event_id,
-            device_uuid.clone(),
-            snapshot.clone(),
-        );
+            device_uuid: device_uuid.clone(),
+            snapshot: snapshot.clone(),
+            snapshot_taken,
+            generation: generation.as_ref(),
+            my_generation,
+        });
+        persist_clock.note_snapshot_saved(now_ms(&started));
         force_scan = false;
+    } else if !snapshot_taken {
+        if let Ok(next) = snapshot_tree(&root) {
+            snapshot = next;
+            snapshot_taken = true;
+        }
+        persist_checkpoint(PersistRequest {
+            store_path: &store_path,
+            store: &mut store,
+            root: &root_str,
+            last_event_id,
+            device_uuid: device_uuid.clone(),
+            snapshot: snapshot.clone(),
+            snapshot_taken,
+            generation: generation.as_ref(),
+            my_generation,
+        });
+        persist_clock.note_snapshot_saved(now_ms(&started));
     }
 
     loop {
@@ -185,18 +239,23 @@ fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: m
                 &source,
                 false,
             );
-            if let Ok(next) = snapshot_tree(&root) {
-                snapshot = next;
-            }
-            persist_progress(
-                &store_path,
-                &mut store,
-                &root_str,
+            persist_checkpoint(PersistRequest {
+                store_path: &store_path,
+                store: &mut store,
+                root: &root_str,
                 last_event_id,
-                device_uuid.clone(),
+                device_uuid: device_uuid.clone(),
                 snapshot,
-            );
+                snapshot_taken,
+                generation: generation.as_ref(),
+                my_generation,
+            });
             break;
+        }
+
+        if queue_overflow.swap(false, Ordering::SeqCst) {
+            force_scan = true;
+            batcher.mark_overflow(now_ms(&started));
         }
 
         let timeout = batcher
@@ -218,30 +277,41 @@ fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: m
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                // Stream ended; keep the worker alive until stop so a later
-                // root switch can still persist the snapshot.
                 thread::sleep(Duration::from_millis(200));
             }
         }
 
+        let now = now_ms(&started);
         if force_scan {
             flush_and_emit(&app, &root, &mut batcher, &mut last_event_id, &source, true);
-            emit_scan_diff(&app, &root, &snapshot, last_event_id, "scan");
+            emit_scan_diff(
+                &app,
+                &root,
+                &snapshot,
+                snapshot_taken,
+                last_event_id,
+                "scan",
+            );
             if let Ok(next) = snapshot_tree(&root) {
                 snapshot = next;
+                snapshot_taken = true;
             }
-            persist_progress(
-                &store_path,
-                &mut store,
-                &root_str,
+            persist_checkpoint(PersistRequest {
+                store_path: &store_path,
+                store: &mut store,
+                root: &root_str,
                 last_event_id,
-                device_uuid.clone(),
-                snapshot.clone(),
-            );
+                device_uuid: device_uuid.clone(),
+                snapshot: snapshot.clone(),
+                snapshot_taken,
+                generation: generation.as_ref(),
+                my_generation,
+            });
+            persist_clock.note_snapshot_saved(now);
             force_scan = false;
             source = "live".to_string();
             awaiting_history = false;
-        } else if batcher.should_flush(now_ms(&started)) {
+        } else if batcher.should_flush(now) {
             let overflow = flush_and_emit(
                 &app,
                 &root,
@@ -250,23 +320,56 @@ fn run_watch_loop(app: AppHandle, root: PathBuf, store_path: PathBuf, stop_rx: m
                 &source,
                 false,
             );
+            persist_clock.mark_event_id_dirty();
             if overflow {
-                emit_scan_diff(&app, &root, &snapshot, last_event_id, "scan");
+                force_scan = true;
+            } else if persist_clock.should_refresh_snapshot(now) {
+                if let Ok(next) = snapshot_tree(&root) {
+                    snapshot = next;
+                    snapshot_taken = true;
+                }
+                persist_checkpoint(PersistRequest {
+                    store_path: &store_path,
+                    store: &mut store,
+                    root: &root_str,
+                    last_event_id,
+                    device_uuid: device_uuid.clone(),
+                    snapshot: snapshot.clone(),
+                    snapshot_taken,
+                    generation: generation.as_ref(),
+                    my_generation,
+                });
+                persist_clock.note_snapshot_saved(now);
+            } else if persist_clock.should_save_event_id(now) {
+                persist_checkpoint(PersistRequest {
+                    store_path: &store_path,
+                    store: &mut store,
+                    root: &root_str,
+                    last_event_id,
+                    device_uuid: device_uuid.clone(),
+                    snapshot: snapshot.clone(),
+                    snapshot_taken,
+                    generation: generation.as_ref(),
+                    my_generation,
+                });
+                persist_clock.note_event_id_saved(now);
             }
-            if let Ok(next) = snapshot_tree(&root) {
-                snapshot = next;
-            }
-            persist_progress(
-                &store_path,
-                &mut store,
-                &root_str,
-                last_event_id,
-                device_uuid.clone(),
-                snapshot.clone(),
-            );
             if !awaiting_history {
                 source = "live".to_string();
             }
+        } else if persist_clock.should_save_event_id(now) {
+            persist_checkpoint(PersistRequest {
+                store_path: &store_path,
+                store: &mut store,
+                root: &root_str,
+                last_event_id,
+                device_uuid: device_uuid.clone(),
+                snapshot: snapshot.clone(),
+                snapshot_taken,
+                generation: generation.as_ref(),
+                my_generation,
+            });
+            persist_clock.note_event_id_saved(now);
         }
     }
 
@@ -289,7 +392,7 @@ fn ingest_events(
     source: &mut String,
     now_ms: u64,
 ) {
-    let mut hints = Vec::new();
+    let mut coalesced: BTreeMap<PathBuf, RawFsEvent> = BTreeMap::new();
     for event in events {
         batcher.note_event_id(event.event_id, now_ms);
         match classify_flags(event.flags) {
@@ -306,29 +409,81 @@ fn ingest_events(
                 if *awaiting_history {
                     *source = "history".to_string();
                 }
-                if event.path.as_os_str().is_empty() || !path_is_under_root(root, &event.path) {
+                if event.path.as_os_str().is_empty()
+                    || !path_is_under_root(root, &event.path)
+                    || is_app_internal_path(&event.path)
+                {
                     continue;
                 }
-                let exists = fs::symlink_metadata(&event.path).is_ok();
-                let inode = if exists { inode_of(&event.path) } else { None };
-                let renamed = event.flags & FLAG_ITEM_RENAMED != 0;
-                hints.push(RenameHint {
-                    path: event.path.to_string_lossy().into_owned(),
-                    kind: kind_from_item_flags(event.flags, exists),
-                    renamed,
-                    exists,
-                    inode,
-                    is_dir: flags::item_is_dir(event.flags)
-                        || (event.is_dir && !flags::item_is_file(event.flags)),
-                    event_id: event.event_id,
-                });
+                coalesced.insert(event.path.clone(), event);
             }
         }
     }
 
-    for change in pair_renames(hints) {
-        if path_is_under_root(root, Path::new(&change.path)) {
-            batcher.push(change, now_ms);
+    for event in coalesced.into_values() {
+        let renamed = event.flags & FLAG_ITEM_RENAMED != 0;
+        let (exists, inode) = if renamed {
+            stat_for_rename(&event.path)
+        } else {
+            (event.flags & flags::FLAG_ITEM_REMOVED == 0, None)
+        };
+        let hint = RenameHint {
+            path: event.path.to_string_lossy().into_owned(),
+            kind: kind_from_item_flags(event.flags, exists),
+            renamed,
+            exists,
+            inode,
+            is_dir: flags::item_is_dir(event.flags)
+                || (event.is_dir && !flags::item_is_file(event.flags)),
+            event_id: event.event_id,
+        };
+        if renamed {
+            batcher.push_rename(hint, now_ms);
+        } else {
+            batcher.push(
+                PendingChange {
+                    path: hint.path,
+                    kind: hint.kind,
+                    from_path: None,
+                    inode: hint.inode,
+                    is_dir: hint.is_dir,
+                    event_id: hint.event_id,
+                },
+                now_ms,
+            );
+        }
+    }
+}
+
+fn stat_for_rename(path: &Path) -> (bool, Option<u64>) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (true, Some(meta.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                (true, None)
+            }
+        }
+        Err(_) => (false, None),
+    }
+}
+
+#[cfg(test)]
+pub fn try_enqueue_events(
+    tx: &SyncSender<Vec<RawFsEvent>>,
+    overflow: &AtomicBool,
+    batch: Vec<RawFsEvent>,
+) -> bool {
+    match tx.try_send(batch) {
+        Ok(()) => true,
+        Err(_) => {
+            overflow.store(true, Ordering::SeqCst);
+            false
         }
     }
 }
@@ -376,10 +531,15 @@ fn emit_batch(
     overflow
 }
 
+pub fn should_emit_scan_diff(snapshot_taken: bool) -> bool {
+    snapshot_taken
+}
+
 fn emit_scan_diff(
     app: &AppHandle,
     root: &Path,
     previous: &[scan::SnapshotEntry],
+    snapshot_taken: bool,
     last_event_id: u64,
     source: &str,
 ) {
@@ -396,9 +556,9 @@ fn emit_scan_diff(
         return;
     };
 
-    if previous.is_empty() {
-        // First watch of this root: remember the tree, do not flood the UI
-        // with a create event for every existing file.
+    if !should_emit_scan_diff(snapshot_taken) {
+        // First watch of this root, including an empty folder: remember the
+        // tree and do not flood the UI with a create for every existing file.
         return;
     }
 
@@ -421,42 +581,37 @@ fn emit_scan_diff(
     let _ = app.emit(FS_WATCH_EVENT, payload);
 }
 
-fn persist_progress(
-    store_path: &Path,
-    store: &mut persist::WatchStore,
-    root: &str,
+struct PersistRequest<'a> {
+    store_path: &'a Path,
+    store: &'a mut persist::WatchStore,
+    root: &'a str,
     last_event_id: u64,
     device_uuid: Option<String>,
     snapshot: Vec<scan::SnapshotEntry>,
-) {
+    snapshot_taken: bool,
+    generation: &'a AtomicU64,
+    my_generation: u64,
+}
+
+fn persist_checkpoint(req: PersistRequest<'_>) {
+    if req.generation.load(Ordering::SeqCst) != req.my_generation {
+        return;
+    }
     upsert_checkpoint(
-        store,
+        req.store,
         WatchCheckpoint {
-            root: root.to_string(),
-            last_event_id,
-            device_uuid,
-            snapshot,
+            root: req.root.to_string(),
+            last_event_id: req.last_event_id,
+            device_uuid: req.device_uuid,
+            snapshot: req.snapshot,
+            snapshot_taken: req.snapshot_taken,
         },
     );
-    let _ = save_store(store_path, store);
+    let _ = save_store(req.store_path, req.store);
 }
 
 fn now_ms(started: &Instant) -> u64 {
     started.elapsed().as_millis() as u64
-}
-
-fn inode_of(path: &Path) -> Option<u64> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
 }
 
 fn current_device_uuid(root: &Path) -> Option<String> {
@@ -497,20 +652,22 @@ fn platform_history_available() -> bool {
 fn start_platform_session(
     root: &Path,
     since_when: u64,
-    tx: mpsc::Sender<Vec<RawFsEvent>>,
+    tx: SyncSender<Vec<RawFsEvent>>,
+    overflow: Arc<AtomicBool>,
 ) -> Result<macos::FsEventsSession, String> {
     debug_assert_eq!(
         flags::STREAM_CREATE_FLAGS & flags::CREATE_FLAG_FILE_EVENTS,
         flags::CREATE_FLAG_FILE_EVENTS
     );
-    macos::FsEventsSession::start(root.to_path_buf(), since_when, tx)
+    macos::FsEventsSession::start(root.to_path_buf(), since_when, tx, overflow)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn start_platform_session(
     _root: &Path,
     _since_when: u64,
-    _tx: mpsc::Sender<Vec<RawFsEvent>>,
+    _tx: SyncSender<Vec<RawFsEvent>>,
+    _overflow: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _ = flags::STREAM_CREATE_FLAGS
         | flags::CREATE_FLAG_FILE_EVENTS
@@ -549,6 +706,7 @@ mod tests {
             last_event_id: 15,
             device_uuid: Some("disk".into()),
             snapshot: Vec::new(),
+            snapshot_taken: true,
         };
         assert_eq!(
             decide_resume(Some(&saved), "/library", Some("disk"), Some(20), true),
@@ -570,5 +728,46 @@ mod tests {
         fs::write(&inside, b"x").unwrap();
         assert!(path_is_under_root(&root, &inside));
         assert!(!path_is_under_root(&root, Path::new("/tmp")));
+    }
+
+    #[test]
+    fn root_switch_does_not_join_the_previous_worker() {
+        let mut runtime = WatchRuntime {
+            store_path: default_store_path(),
+            stop: None,
+            worker: None,
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        let (stop_tx, stop_rx) = mpsc::channel();
+        runtime.stop = Some(stop_tx);
+        runtime.worker = Some(thread::spawn(move || {
+            let _ = stop_rx.recv();
+            thread::sleep(Duration::from_secs(2));
+        }));
+        let started = Instant::now();
+        stop_runtime(&mut runtime);
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn empty_folder_first_watch_is_not_treated_as_already_scanned() {
+        assert!(!should_emit_scan_diff(false));
+        assert!(should_emit_scan_diff(true));
+    }
+
+    #[test]
+    fn bounded_event_queue_overflows_instead_of_growing() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let overflow = AtomicBool::new(false);
+        assert!(try_enqueue_events(&tx, &overflow, Vec::new()));
+        assert!(!try_enqueue_events(&tx, &overflow, Vec::new()));
+        assert!(overflow.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn app_internal_events_are_excluded_from_watch_paths() {
+        let internal = persist::app_support_dir().join("fs-watch.json");
+        assert!(is_app_internal_path(&internal));
+        assert!(!is_app_internal_path(Path::new("/photos/a.jpg")));
     }
 }

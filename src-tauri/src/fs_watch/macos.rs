@@ -7,8 +7,9 @@ use core_foundation::string::CFString;
 use core_foundation::uuid::CFUUID;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -65,7 +66,8 @@ extern "C" {
 }
 
 struct CallbackState {
-    tx: Sender<Vec<RawFsEvent>>,
+    tx: SyncSender<Vec<RawFsEvent>>,
+    overflow: Arc<AtomicBool>,
 }
 
 pub struct FsEventsSession {
@@ -77,14 +79,15 @@ impl FsEventsSession {
     pub fn start(
         root: PathBuf,
         since_when: u64,
-        tx: Sender<Vec<RawFsEvent>>,
+        tx: SyncSender<Vec<RawFsEvent>>,
+        overflow: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let (stop_tx, stop_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("fs-events".into())
             .spawn(move || {
-                run_stream_thread(root, since_when, tx, stop_rx, ready_tx);
+                run_stream_thread(root, since_when, tx, overflow, stop_rx, ready_tx);
             })
             .map_err(|err| err.to_string())?;
 
@@ -172,9 +175,10 @@ pub fn history_available() -> bool {
 fn run_stream_thread(
     root: PathBuf,
     since_when: u64,
-    tx: Sender<Vec<RawFsEvent>>,
+    tx: SyncSender<Vec<RawFsEvent>>,
+    overflow: Arc<AtomicBool>,
     stop_rx: mpsc::Receiver<()>,
-    ready_tx: Sender<Result<(), String>>,
+    ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     let path = match root.to_str() {
         Some(path) => path,
@@ -186,7 +190,7 @@ fn run_stream_thread(
 
     let cf_path = CFString::new(path);
     let paths = CFArray::from_CFTypes(&[cf_path.as_CFType()]);
-    let state = Box::new(CallbackState { tx });
+    let state = Box::new(CallbackState { tx, overflow });
     let info = Box::into_raw(state);
 
     let mut context = FSEventStreamContext {
@@ -234,14 +238,18 @@ fn run_stream_thread(
 
     let _ = ready_tx.send(Ok(()));
 
-    let run_loop_ptr = run_loop.as_concrete_TypeRef() as usize;
-    let stop_flag = Arc::new(Mutex::new(false));
+    let run_loop_ref = run_loop.as_concrete_TypeRef();
+    unsafe {
+        CFRetain(run_loop_ref as *const c_void);
+    }
+    let run_loop_ptr = run_loop_ref as usize;
+    let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_flag_thread = stop_flag.clone();
-    thread::spawn(move || {
+    let stop_join = thread::spawn(move || {
         let _ = stop_rx.recv();
-        *stop_flag_thread.lock().expect("stop flag") = true;
+        stop_flag_thread.store(true, Ordering::SeqCst);
         unsafe {
-            CFRunLoopStop(run_loop_ptr as CFRunLoopRef);
+            CFRunLoopWakeUp(run_loop_ptr as CFRunLoopRef);
         }
     });
 
@@ -251,22 +259,27 @@ fn run_stream_thread(
             Duration::from_millis(200),
             false,
         );
-        if *stop_flag.lock().expect("stop flag") {
+        if stop_flag.load(Ordering::SeqCst) {
             break;
         }
     }
+
+    let _ = stop_join.join();
 
     unsafe {
         FSEventStreamStop(stream);
         FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
+        CFRelease(run_loop_ptr as *const c_void);
         drop(Box::from_raw(info));
     }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
 }
 
 extern "C" fn fs_events_callback(
@@ -304,7 +317,9 @@ extern "C" fn fs_events_callback(
             is_dir: item_is_dir(flags),
         });
     }
-    let _ = state.tx.send(batch);
+    if state.tx.try_send(batch).is_err() {
+        state.overflow.store(true, Ordering::SeqCst);
+    }
 }
 
 fn cf_array_string(array: &CFArray<*const c_void>, index: CFIndex) -> Option<String> {

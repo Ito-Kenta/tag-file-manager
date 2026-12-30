@@ -45,7 +45,7 @@ pub fn snapshot_tree(root: &Path) -> std::io::Result<Vec<SnapshotEntry>> {
                 Err(err) => return Err(err),
             };
             let path = item.path();
-            if !path_is_under_root(&root, &path) {
+            if !path_is_under_root(&root, &path) || super::persist::is_app_internal_path(&path) {
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -253,6 +253,19 @@ mod tests {
         assert!(snap
             .iter()
             .all(|e| path_is_under_root(&canonical_root, Path::new(&e.path))));
+    }
+
+    #[test]
+    fn snapshot_skips_app_internal_directories() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("keep.jpg"), b"abc");
+        let internal = super::super::persist::app_support_dir();
+        assert!(super::super::persist::is_app_internal_path(
+            &internal.join("fs-watch.json")
+        ));
+        let snap = snapshot_tree(root).unwrap();
+        assert!(snap.iter().any(|e| e.path.ends_with("keep.jpg")));
     }
 
     #[test]

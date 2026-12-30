@@ -51,6 +51,7 @@ pub struct FlushedBatch {
 #[derive(Debug)]
 pub struct EventBatcher {
     pending: BTreeMap<String, PendingChange>,
+    pending_renames: BTreeMap<String, RenameHint>,
     first_event_ms: Option<u64>,
     last_event_ms: Option<u64>,
     max_event_id: u64,
@@ -69,6 +70,7 @@ impl EventBatcher {
     pub fn with_limits(debounce_ms: u64, max_wait_ms: u64, max_paths: usize) -> Self {
         Self {
             pending: BTreeMap::new(),
+            pending_renames: BTreeMap::new(),
             first_event_ms: None,
             last_event_ms: None,
             max_event_id: 0,
@@ -123,10 +125,24 @@ impl EventBatcher {
         self.last_event_ms = Some(now_ms);
     }
 
+    pub fn push_rename(&mut self, hint: RenameHint, now_ms: u64) {
+        self.note_event_id(hint.event_id, now_ms);
+        if self.overflowed {
+            return;
+        }
+        self.pending_renames.insert(hint.path.clone(), hint);
+        if self.pending.len() + self.pending_renames.len() > self.max_paths {
+            self.overflowed = true;
+            self.pending.clear();
+            self.pending_renames.clear();
+        }
+    }
+
     pub fn mark_overflow(&mut self, now_ms: u64) {
         self.saw_activity = true;
         self.overflowed = true;
         self.pending.clear();
+        self.pending_renames.clear();
         if self.first_event_ms.is_none() {
             self.first_event_ms = Some(now_ms);
         }
@@ -160,6 +176,23 @@ impl EventBatcher {
     pub fn flush(&mut self) -> Option<FlushedBatch> {
         if !self.saw_activity {
             return None;
+        }
+        let rename_hints = std::mem::take(&mut self.pending_renames)
+            .into_values()
+            .collect::<Vec<_>>();
+        for change in pair_renames(rename_hints) {
+            match merge_change(self.pending.get(&change.path), change) {
+                MergeResult::Keep(next) => {
+                    self.pending.insert(next.path.clone(), next);
+                }
+                MergeResult::Drop { path } => {
+                    self.pending.remove(&path);
+                }
+            }
+        }
+        if self.pending.len() > self.max_paths {
+            self.overflowed = true;
+            self.pending.clear();
         }
         let changes = std::mem::take(&mut self.pending)
             .into_values()
@@ -257,29 +290,15 @@ pub fn pair_renames(events: Vec<RenameHint>) -> Vec<PendingChange> {
     }
 
     let mut used_present = vec![false; present.len()];
-    let missing_count = missing.len();
     for gone in missing {
+        let inode_match = present.iter().enumerate().find(|(idx, dest)| {
+            !used_present[*idx] && gone.inode.is_some() && gone.inode == dest.inode
+        });
         let named = present
             .iter()
             .enumerate()
             .find(|(idx, dest)| !used_present[*idx] && names_match(&gone.path, &dest.path));
-        let unique_leftover = if named.is_none()
-            && missing_count == 1
-            && present
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !used_present[*idx])
-                .count()
-                == 1
-        {
-            present
-                .iter()
-                .enumerate()
-                .find(|(idx, _)| !used_present[*idx])
-        } else {
-            None
-        };
-        if let Some((idx, dest)) = named.or(unique_leftover) {
+        if let Some((idx, dest)) = inode_match.or(named) {
             used_present[idx] = true;
             others.push(PendingChange {
                 path: dest.path.clone(),
@@ -436,6 +455,97 @@ mod tests {
         assert!(flushed.overflow);
         assert!(flushed.changes.is_empty());
         assert_eq!(flushed.last_event_id, 20_000);
+    }
+
+    #[test]
+    fn does_not_pair_unrelated_rename_out_and_rename_in() {
+        let paired = pair_renames(vec![
+            RenameHint {
+                path: "/root/gone.jpg".into(),
+                kind: FsChangeKind::Removed,
+                renamed: true,
+                exists: false,
+                inode: None,
+                is_dir: false,
+                event_id: 5,
+            },
+            RenameHint {
+                path: "/root/arrived.jpg".into(),
+                kind: FsChangeKind::Created,
+                renamed: true,
+                exists: true,
+                inode: Some(77),
+                is_dir: false,
+                event_id: 6,
+            },
+        ]);
+        assert_eq!(paired.len(), 2);
+        assert!(paired
+            .iter()
+            .any(|c| c.kind == FsChangeKind::Removed && c.path.ends_with("gone.jpg")));
+        assert!(paired
+            .iter()
+            .any(|c| c.kind == FsChangeKind::Created && c.path.ends_with("arrived.jpg")));
+        assert!(!paired.iter().any(|c| c.kind == FsChangeKind::Moved));
+    }
+
+    #[test]
+    fn pairs_renames_by_inode_even_when_names_differ() {
+        let paired = pair_renames(vec![
+            RenameHint {
+                path: "/root/old.jpg".into(),
+                kind: FsChangeKind::Removed,
+                renamed: true,
+                exists: false,
+                inode: Some(42),
+                is_dir: false,
+                event_id: 5,
+            },
+            RenameHint {
+                path: "/root/new-name.jpg".into(),
+                kind: FsChangeKind::Created,
+                renamed: true,
+                exists: true,
+                inode: Some(42),
+                is_dir: false,
+                event_id: 6,
+            },
+        ]);
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].kind, FsChangeKind::Moved);
+        assert_eq!(paired[0].from_path.as_deref(), Some("/root/old.jpg"));
+    }
+
+    #[test]
+    fn flush_pairs_renames_across_the_whole_batch() {
+        let mut batcher = EventBatcher::new();
+        batcher.push_rename(
+            RenameHint {
+                path: "/root/old.jpg".into(),
+                kind: FsChangeKind::Removed,
+                renamed: true,
+                exists: false,
+                inode: None,
+                is_dir: false,
+                event_id: 1,
+            },
+            0,
+        );
+        batcher.push_rename(
+            RenameHint {
+                path: "/root/album/old.jpg".into(),
+                kind: FsChangeKind::Created,
+                renamed: true,
+                exists: true,
+                inode: Some(9),
+                is_dir: false,
+                event_id: 2,
+            },
+            10,
+        );
+        let flushed = batcher.flush().unwrap();
+        assert_eq!(flushed.changes.len(), 1);
+        assert_eq!(flushed.changes[0].kind, FsChangeKind::Moved);
     }
 
     #[test]

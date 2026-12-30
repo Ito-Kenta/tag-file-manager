@@ -6,6 +6,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub const MAX_STORED_ROOTS: usize = 8;
+pub const SNAPSHOT_INTERVAL_MS: u64 = 5 * 60 * 1000;
+pub const EVENT_ID_SAVE_INTERVAL_MS: u64 = 3_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchCheckpoint {
@@ -14,6 +18,9 @@ pub struct WatchCheckpoint {
     pub device_uuid: Option<String>,
     #[serde(default)]
     pub snapshot: Vec<SnapshotEntry>,
+    /// Distinguishes "never scanned" from "scanned an empty folder".
+    #[serde(default)]
+    pub snapshot_taken: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,15 +124,21 @@ pub fn load_store(path: &Path) -> WatchStore {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn save_store(path: &Path, store: &WatchStore) -> io::Result<()> {
+/// Compact JSON. Returns `Ok(false)` when the on-disk bytes already match.
+pub fn save_store(path: &Path, store: &WatchStore) -> io::Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let raw = serde_json::to_vec(store).map_err(|err| io::Error::other(err.to_string()))?;
+    if let Ok(existing) = fs::read(path) {
+        if existing == raw {
+            return Ok(false);
+        }
+    }
     let tmp = path.with_extension("json.tmp");
-    let raw = serde_json::to_vec_pretty(store).map_err(|err| io::Error::other(err.to_string()))?;
     fs::write(&tmp, raw)?;
     fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn checkpoint_for<'a>(store: &'a WatchStore, root: &str) -> Option<&'a WatchCheckpoint> {
@@ -137,6 +150,106 @@ pub fn upsert_checkpoint(store: &mut WatchStore, checkpoint: WatchCheckpoint) {
     store
         .checkpoints
         .insert(checkpoint.root.clone(), checkpoint);
+    evict_extra_roots(store);
+}
+
+fn evict_extra_roots(store: &mut WatchStore) {
+    while store.checkpoints.len() > MAX_STORED_ROOTS {
+        let victim = store
+            .checkpoints
+            .keys()
+            .find(|key| store.last_root.as_ref() != Some(*key))
+            .cloned();
+        match victim {
+            Some(key) => {
+                store.checkpoints.remove(&key);
+            }
+            None => break,
+        }
+    }
+}
+
+/// After a scan fallback the previous FSEvents ID is no longer a valid cursor.
+pub fn event_id_after_scan_fallback(current_event_id: Option<u64>) -> u64 {
+    current_event_id.unwrap_or(0)
+}
+
+pub fn app_support_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("com.tagfilemanager.app")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::temp_dir().join("com.tagfilemanager.app")
+    }
+}
+
+pub fn app_cache_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("com.tagfilemanager.app")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::temp_dir().join("com.tagfilemanager.app")
+    }
+}
+
+pub fn is_app_internal_path(path: &Path) -> bool {
+    path_is_under(&app_support_dir(), path) || path_is_under(&app_cache_root(), path)
+}
+
+fn path_is_under(base: &Path, path: &Path) -> bool {
+    path == base || path.starts_with(base)
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistClock {
+    last_snapshot_ms: u64,
+    last_event_save_ms: u64,
+    event_id_dirty: bool,
+}
+
+impl PersistClock {
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            last_snapshot_ms: now_ms,
+            last_event_save_ms: now_ms,
+            event_id_dirty: false,
+        }
+    }
+
+    pub fn mark_event_id_dirty(&mut self) {
+        self.event_id_dirty = true;
+    }
+
+    pub fn should_save_event_id(&self, now_ms: u64) -> bool {
+        self.event_id_dirty
+            && now_ms.saturating_sub(self.last_event_save_ms) >= EVENT_ID_SAVE_INTERVAL_MS
+    }
+
+    pub fn should_refresh_snapshot(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_snapshot_ms) >= SNAPSHOT_INTERVAL_MS
+    }
+
+    pub fn note_event_id_saved(&mut self, now_ms: u64) {
+        self.event_id_dirty = false;
+        self.last_event_save_ms = now_ms;
+    }
+
+    pub fn note_snapshot_saved(&mut self, now_ms: u64) {
+        self.last_snapshot_ms = now_ms;
+        self.note_event_id_saved(now_ms);
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +263,7 @@ mod tests {
             last_event_id: id,
             device_uuid: uuid.map(str::to_string),
             snapshot: Vec::new(),
+            snapshot_taken: false,
         }
     }
 
@@ -232,6 +346,57 @@ mod tests {
             decide_resume(Some(restored), "/photos", Some("uuid-1"), Some(90), true),
             ResumeDecision::ReplayHistory { since_event_id: 77 }
         );
+    }
+
+    #[test]
+    fn scan_fallback_replaces_stale_event_id_with_current() {
+        assert_eq!(event_id_after_scan_fallback(Some(90)), 90);
+        assert_eq!(event_id_after_scan_fallback(None), 0);
+    }
+
+    #[test]
+    fn persist_clock_saves_event_id_every_few_seconds_and_snapshot_every_five_minutes() {
+        let mut clock = PersistClock::new(0);
+        clock.mark_event_id_dirty();
+        assert!(!clock.should_save_event_id(1_000));
+        assert!(clock.should_save_event_id(EVENT_ID_SAVE_INTERVAL_MS));
+        assert!(!clock.should_refresh_snapshot(SNAPSHOT_INTERVAL_MS - 1));
+        assert!(clock.should_refresh_snapshot(SNAPSHOT_INTERVAL_MS));
+        clock.note_event_id_saved(EVENT_ID_SAVE_INTERVAL_MS);
+        assert!(!clock.should_save_event_id(EVENT_ID_SAVE_INTERVAL_MS + 10));
+    }
+
+    #[test]
+    fn save_store_skips_identical_bytes_and_caps_root_count() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fs-watch.json");
+        let mut store = WatchStore::default();
+        upsert_checkpoint(&mut store, checkpoint("/photos", 1, None));
+        assert!(save_store(&path, &store).unwrap());
+        assert!(!save_store(&path, &store).unwrap());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains('\n'));
+
+        for i in 0..(MAX_STORED_ROOTS + 3) {
+            upsert_checkpoint(
+                &mut store,
+                checkpoint(&format!("/root-{i}"), i as u64 + 2, None),
+            );
+        }
+        assert!(store.checkpoints.len() <= MAX_STORED_ROOTS);
+        assert_eq!(
+            store.last_root.as_deref(),
+            Some(format!("/root-{}", MAX_STORED_ROOTS + 2).as_str())
+        );
+    }
+
+    #[test]
+    fn app_internal_paths_are_recognized() {
+        let support = app_support_dir().join("fs-watch.json");
+        let cache = app_cache_root().join("thumbnails").join("x.png");
+        assert!(is_app_internal_path(&support));
+        assert!(is_app_internal_path(&cache));
+        assert!(!is_app_internal_path(Path::new("/photos/a.jpg")));
     }
 
     #[test]
