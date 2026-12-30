@@ -15,6 +15,9 @@ pub struct SnapshotEntry {
     pub inode: Option<u64>,
     pub size: u64,
     pub modified_ms: Option<u64>,
+    /// Birth time in nanoseconds. Missing on filesystems that cannot report it.
+    #[serde(default)]
+    pub birth_ns: Option<u64>,
     pub is_dir: bool,
 }
 
@@ -59,6 +62,7 @@ pub fn snapshot_tree(root: &Path) -> std::io::Result<Vec<SnapshotEntry>> {
                 inode: metadata_inode(&meta),
                 size: if is_dir { 0 } else { meta.len() },
                 modified_ms: metadata_modified_ms(&meta),
+                birth_ns: metadata_birth_ns(&meta),
                 is_dir,
             });
             // Do not follow symlinks: a link out of the root must not pull in
@@ -205,6 +209,13 @@ fn metadata_modified_ms(meta: &fs::Metadata) -> Option<u64> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
+}
+
+fn metadata_birth_ns(meta: &fs::Metadata) -> Option<u64> {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
 }
 
 fn metadata_inode(meta: &fs::Metadata) -> Option<u64> {

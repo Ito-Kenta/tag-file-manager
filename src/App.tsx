@@ -202,8 +202,9 @@ export default function App() {
       setEntries(listing.entries);
       setSelectedPath(keepSelectionAfterReload(nextSelectedPath, entryPaths));
       setThumbnails((current) => keepThumbnailsForEntries(current, entryPaths));
+      const listed = new Set(entryPaths);
       requestedRef.current = new Set(
-        [...requestedRef.current].filter((requested) => entryPaths.includes(requested)),
+        [...requestedRef.current].filter((requested) => listed.has(requested)),
       );
       setRestoreScrollTop(scrollTop);
       const mediaPaths = listing.entries

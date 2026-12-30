@@ -226,10 +226,10 @@ fn reconcile_root(
             continue;
         };
         if existing.contains(last_path) || Path::new(last_path).symlink_metadata().is_ok() {
-            if snapshot_by_path
-                .get(last_path)
-                .is_some_and(|entry| snapshot_stat_matches(row, entry))
-            {
+            if snapshot_by_path.get(last_path).is_some_and(|entry| {
+                snapshot_identity_matches(row, entry)
+                    && crate::fingerprint::volume_id_is_stable_for_path(Path::new(last_path))
+            }) {
                 continue;
             }
             for path in store.follow_existing_at(Path::new(last_path))? {
@@ -268,15 +268,26 @@ fn reconcile_root(
     Ok(changed.into_iter().collect())
 }
 
-pub fn snapshot_stat_matches(
+/// Cheap identity check used only to skip fingerprinting on overflow.
+/// Matches PR #3 `path_still_bound` for APFS: file ID and birth time must both
+/// be present and equal. Size and mtime are extra guards. Non-APFS volumes
+/// never skip, because `path_still_bound` also requires a partial hash.
+pub fn snapshot_identity_matches(
     row: &crate::meta_db::FileRecord,
     entry: &super::scan::SnapshotEntry,
 ) -> bool {
-    !entry.is_dir
-        && row.size == entry.size
+    if entry.is_dir {
+        return false;
+    }
+    let birth_matches = matches!(
+        (row.birth_ns, entry.birth_ns),
+        (Some(stored), Some(current)) if stored == current
+    );
+    row.size == entry.size
         && row.modified_ms == entry.modified_ms
         && row.file_id.is_some()
         && row.file_id == entry.inode
+        && birth_matches
 }
 
 pub fn metadata_changed_payload(paths: &[String]) -> Vec<String> {
@@ -498,32 +509,30 @@ mod tests {
         assert_eq!(stored.rating, Some(4));
     }
 
+    fn overflow_batch(root: &Path) -> WatchSyncBatch {
+        WatchSyncBatch {
+            root: root.to_string_lossy().into_owned(),
+            changes: Vec::new(),
+            overflow: true,
+            rescan_required: true,
+            generation: 2,
+        }
+    }
+
     #[test]
     fn overflow_skips_fingerprint_when_stat_matches() {
+        let _follow = override_file_id_follow(true);
         let (dir, store) = store();
         let file = dir.path().join("keep.jpg");
         fs::write(&file, b"same-bytes").unwrap();
         store
             .set_metadata(&file, vec!["keep".into()], None, Some(2), None)
             .unwrap();
-        crate::metadata::FOLLOW_FINGERPRINT_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+        store.reset_follow_fingerprint_count();
 
-        apply_watch_batch(
-            &store,
-            &WatchSyncBatch {
-                root: dir.path().to_string_lossy().into_owned(),
-                changes: Vec::new(),
-                overflow: true,
-                rescan_required: true,
-                generation: 2,
-            },
-        )
-        .unwrap();
+        apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
 
-        assert_eq!(
-            crate::metadata::FOLLOW_FINGERPRINT_COUNT.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(store.follow_fingerprint_count(), 0);
         assert_eq!(
             store.get_metadata(&file).unwrap().tags,
             vec!["keep".to_string()]
@@ -531,7 +540,57 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_stat_match_requires_size_mtime_and_inode() {
+    fn overflow_does_not_skip_fingerprint_on_non_apfs() {
+        let _follow = override_file_id_follow(false);
+        let (dir, store) = store();
+        let file = dir.path().join("keep.jpg");
+        fs::write(&file, b"same-bytes").unwrap();
+        store
+            .set_metadata(&file, vec!["keep".into()], None, Some(2), None)
+            .unwrap();
+        store.reset_follow_fingerprint_count();
+
+        apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
+
+        assert!(store.follow_fingerprint_count() > 0);
+        assert_eq!(
+            store.get_metadata(&file).unwrap().tags,
+            vec!["keep".to_string()]
+        );
+    }
+
+    #[test]
+    fn overflow_recreated_file_with_restored_mtime_is_marked_missing() {
+        let _follow = override_file_id_follow(false);
+        let (dir, store) = store();
+        let file = dir.path().join("reuse.jpg");
+        fs::write(&file, b"aaaa").unwrap();
+        store
+            .set_metadata(&file, vec!["old".into()], None, Some(4), None)
+            .unwrap();
+        let before = fs::metadata(&file).unwrap();
+        let mtime = before.modified().unwrap();
+        fs::write(&file, b"bbbb").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        store.reset_follow_fingerprint_count();
+
+        let changed = apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
+
+        assert!(store.follow_fingerprint_count() > 0);
+        assert!(changed.iter().any(|path| path.ends_with("reuse.jpg")));
+        let loaded = store.get_metadata(&file).unwrap();
+        assert!(loaded.tags.is_empty());
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 1);
+    }
+
+    #[test]
+    fn snapshot_identity_match_requires_file_id_and_birth() {
         let row = crate::meta_db::FileRecord {
             id: 1,
             last_path: Some("/lib/a.jpg".into()),
@@ -550,12 +609,19 @@ mod tests {
             inode: Some(10),
             size: 4,
             modified_ms: Some(20),
+            birth_ns: Some(1),
             is_dir: false,
         };
-        assert!(snapshot_stat_matches(&row, &entry));
-        let mut changed = entry.clone();
-        changed.size = 5;
-        assert!(!snapshot_stat_matches(&row, &changed));
+        assert!(snapshot_identity_matches(&row, &entry));
+        let mut missing_birth = entry.clone();
+        missing_birth.birth_ns = None;
+        assert!(!snapshot_identity_matches(&row, &missing_birth));
+        let mut changed_birth = entry.clone();
+        changed_birth.birth_ns = Some(2);
+        assert!(!snapshot_identity_matches(&row, &changed_birth));
+        let mut changed_size = entry.clone();
+        changed_size.size = 5;
+        assert!(!snapshot_identity_matches(&row, &changed_size));
     }
 
     #[test]

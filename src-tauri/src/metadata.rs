@@ -5,10 +5,6 @@ use crate::fingerprint::{
 };
 
 const MAX_CANDIDATES: usize = 10;
-
-#[cfg(test)]
-pub static FOLLOW_FINGERPRINT_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 use crate::meta_db::{
     find_bound_under_tx, find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
     find_missing_by_partial_hash_tx, list_all_tags, mark_missing, normalize_source_url,
@@ -51,6 +47,8 @@ pub struct FileMetadataDto {
 #[derive(Clone)]
 pub struct MetadataStore {
     db: Arc<Mutex<MetaDb>>,
+    #[cfg(test)]
+    follow_fingerprint_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -104,7 +102,21 @@ impl MetadataStore {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         Ok(Self {
             db: Arc::new(Mutex::new(MetaDb::open(path)?)),
+            #[cfg(test)]
+            follow_fingerprint_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    pub fn follow_fingerprint_count(&self) -> usize {
+        self.follow_fingerprint_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn reset_follow_fingerprint_count(&self) {
+        self.follow_fingerprint_count
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn upsert_fingerprint(&self, path: &Path) -> Result<FileMetadataDto, AppError> {
@@ -204,7 +216,8 @@ impl MetadataStore {
         }
 
         #[cfg(test)]
-        FOLLOW_FINGERPRINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.follow_fingerprint_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let fingerprint = match compute_fingerprint(path) {
             Ok(fingerprint) => fingerprint,
             Err(_) => return Ok(Vec::new()),
