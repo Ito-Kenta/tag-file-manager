@@ -38,6 +38,7 @@ pub fn activate_root(
     debug_assert!(!crate::access::asset_protocol_grants_user_folders());
     allow_asset_dir(&app, &state.cache_dir, true)?;
     state.thumbnails.bump_generation();
+    crate::fs_watch::on_root_selected(&app, &canonical);
     Ok(canonical.to_string_lossy().into_owned())
 }
 
