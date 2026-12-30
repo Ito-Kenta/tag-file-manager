@@ -124,6 +124,39 @@ pub fn should_read_file_contents(dataless: bool) -> bool {
     !dataless
 }
 
+pub fn compute_full_hash(path: &Path) -> Result<String, AppError> {
+    let link_meta = fs::symlink_metadata(path).map_err(AppError::from_io)?;
+    if is_dataless_path(Some(path), &link_meta) {
+        return Err(AppError::Io(
+            "クラウド上のみのファイルは完全ハッシュを計算しません".into(),
+        ));
+    }
+    let resolved = fs::canonicalize(path).map_err(AppError::from_io)?;
+    let meta = fs::metadata(&resolved).map_err(AppError::from_io)?;
+    if is_dataless_path(Some(&resolved), &meta) {
+        return Err(AppError::Io(
+            "クラウド上のみのファイルは完全ハッシュを計算しません".into(),
+        ));
+    }
+    let file = File::open(&resolved).map_err(AppError::from_io)?;
+    stream_full_hash(&file).map_err(AppError::from_io)
+}
+
+pub fn stream_full_hash(file: &File) -> io::Result<String> {
+    use std::io::Read;
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = file.try_clone()?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 pub fn partial_hash_for_path(
     path: &Path,
     size: u64,

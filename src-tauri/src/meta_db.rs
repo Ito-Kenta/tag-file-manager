@@ -5,7 +5,13 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
+pub const MISSING_EMPTY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+const MIGRATION_V2: &str = r#"
+DROP INDEX IF EXISTS idx_files_volume_file;
+CREATE INDEX IF NOT EXISTS idx_files_volume_file ON files(volume_id, file_id);
+"#;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -26,7 +32,10 @@ CREATE TABLE IF NOT EXISTS files (
     updated_at_ms INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_files_volume_file ON files(volume_id, file_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_volume_file
+    ON files(volume_id, file_id)
+    WHERE volume_id IS NOT NULL AND file_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_files_partial_hash ON files(partial_hash);
 CREATE INDEX IF NOT EXISTS idx_files_last_path ON files(last_path);
 
@@ -130,6 +139,18 @@ impl MetaDb {
     }
 
     #[cfg(test)]
+    pub fn index_sql(&self, name: &str) -> Result<Option<String>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    #[cfg(test)]
     pub fn file_row_count(&self) -> Result<i64, AppError> {
         self.conn
             .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
@@ -152,6 +173,91 @@ fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, App
     )
     .optional()
     .map_err(db_err)
+}
+
+pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
+    conn.query_row(
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE last_path = ?1",
+        params![path],
+        row_to_record,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+pub fn find_by_volume_file_tx(
+    conn: &Connection,
+    volume_id: &str,
+    file_id: u64,
+) -> Result<Vec<FileRecord>, AppError> {
+    query_records(
+        conn,
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE volume_id = ?1 AND file_id = ?2",
+        params![volume_id, file_id as i64],
+    )
+}
+
+pub fn find_by_partial_hash_tx(
+    conn: &Connection,
+    partial_hash: &str,
+    size: u64,
+) -> Result<Vec<FileRecord>, AppError> {
+    query_records(
+        conn,
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE partial_hash = ?1 AND size = ?2",
+        params![partial_hash, size as i64],
+    )
+}
+
+pub fn find_missing_reusable_tx(
+    conn: &Connection,
+    fingerprint: &FileFingerprint,
+) -> Result<Option<FileRecord>, AppError> {
+    let Some(partial_hash) = fingerprint.partial_hash.as_deref() else {
+        return Ok(None);
+    };
+    let rows = find_by_partial_hash_tx(conn, partial_hash, fingerprint.size)?;
+    Ok(rows.into_iter().find(|row| {
+        row.last_path.is_none()
+            && match (row.full_hash.as_deref(), fingerprint.full_hash.as_deref()) {
+                (Some(stored), Some(current)) => stored == current,
+                (Some(_), None) | (None, Some(_)) => false,
+                (None, None) => true,
+            }
+    }))
+}
+
+pub fn purge_empty_missing_tx(tx: &Transaction<'_>, now: i64) -> Result<(), AppError> {
+    tx.execute(
+        "DELETE FROM files
+         WHERE last_path IS NULL
+           AND updated_at_ms < ?1
+           AND id NOT IN (
+             SELECT file_row_id FROM file_metadata
+             WHERE notes IS NOT NULL OR rating IS NOT NULL OR source_url IS NOT NULL
+           )
+           AND id NOT IN (SELECT file_row_id FROM file_tags)",
+        params![now - MISSING_EMPTY_TTL_MS],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn query_records<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<FileRecord>, AppError> {
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let rows = stmt.query_map(params, row_to_record).map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(db_err)?);
+    }
+    Ok(out)
 }
 
 pub fn find_by_id(conn: &Connection, id: i64) -> Result<Option<FileRecord>, AppError> {
@@ -194,6 +300,18 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
         tx.pragma_update(None, "user_version", 1).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         current = 1;
+    }
+    if current < 2 {
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V2).map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
+            params![2, now_ms()],
+        )
+        .map_err(db_err)?;
+        tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        current = 2;
     }
     if current > SCHEMA_VERSION {
         return Err(AppError::Io(format!(
@@ -487,6 +605,30 @@ mod tests {
         .unwrap();
         assert_eq!(db.file_row_count().unwrap(), 1);
         assert!(db.find_by_path("/tmp/keep").unwrap().is_none());
+    }
+
+    #[test]
+    fn migrates_version_1_unique_index_to_version_2() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_volume_file'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(sql.to_uppercase().contains("UNIQUE"));
+        }
+
+        let db = MetaDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        let sql = db.index_sql("idx_files_volume_file").unwrap().unwrap();
+        assert!(!sql.to_uppercase().contains("UNIQUE"));
     }
 
     #[test]

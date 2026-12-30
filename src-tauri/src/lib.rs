@@ -97,6 +97,7 @@ pub fn run() {
             meta_commands::get_file_metadata,
             meta_commands::set_file_metadata,
             meta_commands::rebind_file_metadata,
+            meta_commands::confirm_rebind,
             meta_commands::set_file_full_hash,
         ])
         .run(tauri::generate_context!())
