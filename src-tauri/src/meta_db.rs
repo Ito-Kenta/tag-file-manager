@@ -9,8 +9,12 @@ pub const SCHEMA_VERSION: i32 = 3;
 pub const MISSING_EMPTY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 const MIGRATION_V3: &str = r#"
-ALTER TABLE files ADD COLUMN birth_ms INTEGER;
+ALTER TABLE files ADD COLUMN birth_ns INTEGER;
+ALTER TABLE files ADD COLUMN origin_path TEXT;
+UPDATE files SET origin_path = last_path WHERE origin_path IS NULL;
 "#;
+
+const FILE_COLUMNS: &str = "id, last_path, origin_path, file_id, volume_id, size, modified_ms, birth_ns, partial_hash, full_hash, updated_at_ms";
 
 const MIGRATION_V2: &str = r#"
 DROP INDEX IF EXISTS idx_files_volume_file;
@@ -66,13 +70,15 @@ CREATE TABLE IF NOT EXISTS file_tags (
 pub struct FileRecord {
     pub id: i64,
     pub last_path: Option<String>,
+    pub origin_path: Option<String>,
     pub file_id: Option<u64>,
     pub volume_id: Option<String>,
     pub size: u64,
     pub modified_ms: Option<u64>,
-    pub birth_ms: Option<u64>,
+    pub birth_ns: Option<u64>,
     pub partial_hash: Option<String>,
     pub full_hash: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -103,8 +109,11 @@ impl MetaDb {
         if !db.has_full_hash_column()? {
             return Err(AppError::Io("full_hash 列がありません".into()));
         }
-        if !db.has_column("birth_ms")? {
-            return Err(AppError::Io("birth_ms 列がありません".into()));
+        if !db.has_column("birth_ns")? {
+            return Err(AppError::Io("birth_ns 列がありません".into()));
+        }
+        if !db.has_column("origin_path")? {
+            return Err(AppError::Io("origin_path 列がありません".into()));
         }
         Ok(db)
     }
@@ -195,13 +204,23 @@ impl MetaDb {
     pub fn load_metadata_for_test(&self, id: i64) -> Result<StoredMetadata, AppError> {
         load_metadata(&self.conn, id)
     }
+
+    #[cfg(test)]
+    pub fn missing_row_count_for_test(&self) -> Result<i64, AppError> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE last_path IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+    }
 }
 
 #[cfg(test)]
 fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
     conn.query_row(
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash, full_hash
-         FROM files WHERE last_path = ?1",
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE last_path = ?1"),
         params![path],
         row_to_record,
     )
@@ -211,8 +230,7 @@ fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, App
 
 pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
     conn.query_row(
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash, full_hash
-         FROM files WHERE last_path = ?1",
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE last_path = ?1"),
         params![path],
         row_to_record,
     )
@@ -227,8 +245,7 @@ pub fn find_by_volume_file_tx(
 ) -> Result<Vec<FileRecord>, AppError> {
     query_records(
         conn,
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash, full_hash
-         FROM files WHERE volume_id = ?1 AND file_id = ?2",
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE volume_id = ?1 AND file_id = ?2"),
         params![volume_id, file_id as i64],
     )
 }
@@ -240,8 +257,7 @@ pub fn find_by_partial_hash_tx(
 ) -> Result<Vec<FileRecord>, AppError> {
     query_records(
         conn,
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash, full_hash
-         FROM files WHERE partial_hash = ?1 AND size = ?2",
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE partial_hash = ?1 AND size = ?2"),
         params![partial_hash, size as i64],
     )
 }
@@ -289,8 +305,7 @@ fn query_records<P: rusqlite::Params>(
 
 pub fn find_by_id(conn: &Connection, id: i64) -> Result<Option<FileRecord>, AppError> {
     conn.query_row(
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash, full_hash
-         FROM files WHERE id = ?1",
+        &format!("SELECT {FILE_COLUMNS} FROM files WHERE id = ?1"),
         params![id],
         row_to_record,
     )
@@ -374,8 +389,8 @@ pub fn upsert_fingerprint(
     if let Some(id) = existing_id {
         clear_last_path_except(tx, &fingerprint.path, Some(id))?;
         tx.execute(
-            "UPDATE files SET last_path = ?1, file_id = ?2, volume_id = ?3, size = ?4,
-             modified_ms = ?5, birth_ms = ?6, partial_hash = COALESCE(?7, partial_hash), updated_at_ms = ?8
+            "UPDATE files SET last_path = ?1, origin_path = ?1, file_id = ?2, volume_id = ?3, size = ?4,
+             modified_ms = ?5, birth_ns = ?6, partial_hash = COALESCE(?7, partial_hash), updated_at_ms = ?8
              WHERE id = ?9",
             params![
                 fingerprint.path,
@@ -383,7 +398,7 @@ pub fn upsert_fingerprint(
                 fingerprint.volume_id,
                 fingerprint.size as i64,
                 fingerprint.modified_ms.map(|v| v as i64),
-                fingerprint.created_ms.map(|v| v as i64),
+                fingerprint.created_ns.map(|v| v as i64),
                 fingerprint.partial_hash,
                 now,
                 id
@@ -394,16 +409,16 @@ pub fn upsert_fingerprint(
         Ok(id)
     } else {
         tx.execute(
-            "INSERT INTO files(last_path, file_id, volume_id, size, modified_ms, birth_ms, partial_hash,
+            "INSERT INTO files(last_path, origin_path, file_id, volume_id, size, modified_ms, birth_ns, partial_hash,
              full_hash, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
             params![
                 fingerprint.path,
                 fingerprint.file_id.map(|v| v as i64),
                 fingerprint.volume_id,
                 fingerprint.size as i64,
                 fingerprint.modified_ms.map(|v| v as i64),
-                fingerprint.created_ms.map(|v| v as i64),
+                fingerprint.created_ns.map(|v| v as i64),
                 fingerprint.partial_hash,
                 now
             ],
@@ -417,11 +432,68 @@ pub fn upsert_fingerprint(
 }
 
 pub fn mark_missing(tx: &Transaction<'_>, file_row_id: i64) -> Result<(), AppError> {
+    let Some(record) = find_by_id(tx, file_row_id)? else {
+        return Ok(());
+    };
+    if record.last_path.is_none() {
+        merge_duplicate_missing_tx(tx, file_row_id)?;
+        return Ok(());
+    }
+    let origin = record
+        .origin_path
+        .clone()
+        .or(record.last_path.clone())
+        .unwrap_or_default();
     tx.execute(
-        "UPDATE files SET last_path = NULL, updated_at_ms = ?1 WHERE id = ?2",
-        params![now_ms(), file_row_id],
+        "UPDATE files SET last_path = NULL, origin_path = COALESCE(origin_path, ?1), updated_at_ms = ?2 WHERE id = ?3",
+        params![origin, now_ms(), file_row_id],
     )
     .map_err(db_err)?;
+    merge_duplicate_missing_tx(tx, file_row_id)?;
+    Ok(())
+}
+
+fn merge_duplicate_missing_tx(tx: &Transaction<'_>, file_row_id: i64) -> Result<(), AppError> {
+    let Some(record) = find_by_id(tx, file_row_id)? else {
+        return Ok(());
+    };
+    if record.last_path.is_some() {
+        return Ok(());
+    }
+    let Some(origin_path) = record.origin_path.as_deref() else {
+        return Ok(());
+    };
+    let Some(partial_hash) = record.partial_hash.as_deref() else {
+        return Ok(());
+    };
+    let metadata = load_metadata(tx, file_row_id)?;
+    let duplicates = query_records(
+        tx,
+        &format!(
+            "SELECT {FILE_COLUMNS} FROM files
+             WHERE last_path IS NULL AND origin_path = ?1 AND partial_hash = ?2 AND id != ?3
+             ORDER BY updated_at_ms DESC, id DESC"
+        ),
+        params![origin_path, partial_hash, file_row_id],
+    )?;
+    for duplicate in duplicates {
+        if load_metadata(tx, duplicate.id)? != metadata {
+            continue;
+        }
+        // Keep the newer missing row and drop the older duplicate only when metadata matches.
+        let drop_id = if record.updated_at_ms > duplicate.updated_at_ms
+            || (record.updated_at_ms == duplicate.updated_at_ms && record.id > duplicate.id)
+        {
+            duplicate.id
+        } else {
+            record.id
+        };
+        tx.execute("DELETE FROM files WHERE id = ?1", params![drop_id])
+            .map_err(db_err)?;
+        if drop_id == file_row_id {
+            return Ok(());
+        }
+    }
     Ok(())
 }
 
@@ -430,20 +502,22 @@ fn clear_last_path_except(
     path: &str,
     keep_id: Option<i64>,
 ) -> Result<(), AppError> {
-    match keep_id {
-        Some(id) => tx
-            .execute(
-                "UPDATE files SET last_path = NULL WHERE last_path = ?1 AND id != ?2",
-                params![path, id],
-            )
-            .map_err(db_err)?,
-        None => tx
-            .execute(
-                "UPDATE files SET last_path = NULL WHERE last_path = ?1",
-                params![path],
-            )
-            .map_err(db_err)?,
+    let ids = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM files WHERE last_path = ?1 AND (?2 IS NULL OR id != ?2)")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![path, keep_id], |row| row.get::<_, i64>(0))
+            .map_err(db_err)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(db_err)?);
+        }
+        ids
     };
+    for id in ids {
+        mark_missing(tx, id)?;
+    }
     Ok(())
 }
 
@@ -571,13 +645,15 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
     Ok(FileRecord {
         id: row.get(0)?,
         last_path: row.get(1)?,
-        file_id: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-        volume_id: row.get(3)?,
-        size: row.get::<_, i64>(4)? as u64,
-        modified_ms: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-        birth_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-        partial_hash: row.get(7)?,
-        full_hash: row.get(8)?,
+        origin_path: row.get(2)?,
+        file_id: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+        volume_id: row.get(4)?,
+        size: row.get::<_, i64>(5)? as u64,
+        modified_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        birth_ns: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+        partial_hash: row.get(8)?,
+        full_hash: row.get(9)?,
+        updated_at_ms: row.get(10)?,
     })
 }
 
@@ -671,7 +747,8 @@ mod tests {
         assert_eq!(db.schema_version().unwrap(), 3);
         let sql = db.index_sql("idx_files_volume_file").unwrap().unwrap();
         assert!(!sql.to_uppercase().contains("UNIQUE"));
-        assert!(db.has_column("birth_ms").unwrap());
+        assert!(db.has_column("birth_ns").unwrap());
+        assert!(db.has_column("origin_path").unwrap());
     }
 
     #[test]
@@ -686,7 +763,65 @@ mod tests {
         }
         let db = MetaDb::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), 3);
-        assert!(db.has_column("birth_ms").unwrap());
+        assert!(db.has_column("birth_ns").unwrap());
+        assert!(db.has_column("origin_path").unwrap());
+    }
+
+    fn seed_legacy_db(path: &Path, version: i32) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        if version >= 2 {
+            conn.execute_batch(MIGRATION_V2).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO files(last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash, created_at_ms, updated_at_ms)
+             VALUES ('/tmp/legacy.bin', 11, 'vol', 4, 1, 'abc', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO file_metadata(file_row_id, notes, rating, source_url) VALUES (?1, 'legacy-note', 4, 'https://example.com')",
+            params![file_id],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO tags(name) VALUES ('legacy')", [])
+            .unwrap();
+        let tag_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO file_tags(file_row_id, tag_id) VALUES (?1, ?2)",
+            params![file_id, tag_id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+    }
+
+    #[test]
+    fn migrates_version_1_with_data_keeps_tags() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        seed_legacy_db(&path, 1);
+        let db = MetaDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        let record = db.find_by_path("/tmp/legacy.bin").unwrap().unwrap();
+        assert!(record.birth_ns.is_none());
+        let stored = db.load_metadata_for_test(record.id).unwrap();
+        assert_eq!(stored.tags, vec!["legacy".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("legacy-note"));
+        assert_eq!(stored.rating, Some(4));
+    }
+
+    #[test]
+    fn migrates_version_2_with_data_keeps_tags() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        seed_legacy_db(&path, 2);
+        let db = MetaDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        let record = db.find_by_path("/tmp/legacy.bin").unwrap().unwrap();
+        let stored = db.load_metadata_for_test(record.id).unwrap();
+        assert_eq!(stored.tags, vec!["legacy".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("legacy-note"));
     }
 
     #[test]

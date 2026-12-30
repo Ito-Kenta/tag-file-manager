@@ -3,6 +3,8 @@ use crate::error::AppError;
 use crate::fingerprint::{
     compute_fingerprint, default_metadata_db_path, volume_is_mounted, FileFingerprint,
 };
+
+const MAX_CANDIDATES: usize = 10;
 use crate::meta_db::{
     find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
     find_missing_by_partial_hash_tx, mark_missing, purge_empty_missing_tx, save_metadata,
@@ -132,7 +134,7 @@ impl MetadataStore {
                 rating,
                 source_url,
             }),
-            false,
+            true,
         )
     }
 
@@ -253,7 +255,7 @@ fn load_lookup_rows(
 
 fn classify_lookup(rows: LookupRows, fingerprint: &FileFingerprint) -> PreparedLookup {
     let path_match = match rows.path_record.as_ref() {
-        Some(record) if same_identity(record, fingerprint) => PathMatch::SameIdentity,
+        Some(record) if path_still_bound(record, fingerprint) => PathMatch::SameIdentity,
         Some(_) => PathMatch::Replaced,
         None => PathMatch::None,
     };
@@ -275,21 +277,36 @@ fn classify_lookup(rows: LookupRows, fingerprint: &FileFingerprint) -> PreparedL
             candidates.push(candidate_from_record(record));
         }
     }
-    for row in rows.hash_rows.iter().chain(rows.missing_rows.iter()) {
-        if row.last_path.as_deref() == Some(fingerprint.path.as_str()) {
-            continue;
+
+    let mut pending: Vec<FileRecord> = rows
+        .hash_rows
+        .iter()
+        .chain(rows.missing_rows.iter())
+        .filter(|row| row.last_path.as_deref() != Some(fingerprint.path.as_str()))
+        .filter(|row| candidates.iter().all(|candidate| candidate.id != row.id))
+        .cloned()
+        .collect();
+    pending.sort_by(|left, right| {
+        right
+            .updated_at_ms
+            .cmp(&left.updated_at_ms)
+            .then(right.id.cmp(&left.id))
+    });
+    pending.dedup_by_key(|row| row.id);
+
+    for (checked_paths, row) in pending.into_iter().enumerate() {
+        if candidates.len() >= MAX_CANDIDATES || checked_paths >= MAX_CANDIDATES {
+            break;
         }
-        if candidates.iter().any(|candidate| candidate.id == row.id) {
-            continue;
-        }
-        let location = previous_location_status(row);
+        let location = previous_location_status(&row);
         if location != LocationStatus::Present || row.last_path.is_none() {
             if location == LocationStatus::Gone {
                 stale_path_ids.push(row.id);
             }
-            candidates.push(candidate_from_record(row));
+            candidates.push(candidate_from_record(&row));
         }
     }
+    candidates.truncate(MAX_CANDIDATES);
 
     let mut snapshot_ids: Vec<i64> = rows
         .path_record
@@ -525,13 +542,27 @@ fn same_file_id(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
 
 fn birth_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
     matches!(
-        (record.birth_ms, fingerprint.created_ms),
+        (record.birth_ns, fingerprint.created_ns),
         (Some(stored), Some(current)) if stored == current
     )
 }
 
 fn same_identity(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
-    same_file_id(record, fingerprint) && birth_matches(record, fingerprint)
+    fingerprint.stable_volume_id
+        && same_file_id(record, fingerprint)
+        && birth_matches(record, fingerprint)
+}
+
+fn path_still_bound(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
+    if !same_file_id(record, fingerprint) || !birth_matches(record, fingerprint) {
+        return false;
+    }
+    if fingerprint.stable_volume_id {
+        return true;
+    }
+    record.size == fingerprint.size
+        && record.modified_ms == fingerprint.modified_ms
+        && record.partial_hash == fingerprint.partial_hash
 }
 
 fn partial_hash_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
@@ -574,7 +605,9 @@ pub fn lookup_loads_all_files() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fingerprint::PARTIAL_HASH_CHUNK_BYTES;
+    use crate::fingerprint::{
+        override_file_id_follow, FileIdFollowGuard, PARTIAL_HASH_CHUNK_BYTES,
+    };
     use std::io::{Seek, SeekFrom, Write};
     use tempfile::tempdir;
 
@@ -583,6 +616,12 @@ mod tests {
         let db_path = dir.path().join("metadata.sqlite");
         let store = MetadataStore::open(&db_path).unwrap();
         (dir, store)
+    }
+
+    fn store_with_follow(enabled: bool) -> (tempfile::TempDir, MetadataStore, FileIdFollowGuard) {
+        let guard = override_file_id_follow(enabled);
+        let (dir, store) = store();
+        (dir, store, guard)
     }
 
     fn write_collision_pair(dir: &Path) -> (PathBuf, PathBuf) {
@@ -665,7 +704,7 @@ mod tests {
 
     #[test]
     fn rename_rebinds_by_file_id() {
-        let (dir, store) = store();
+        let (dir, store, _follow) = store_with_follow(true);
         let original = dir.path().join("before.jpg");
         fs::write(&original, b"same-bytes").unwrap();
         store
@@ -691,7 +730,7 @@ mod tests {
 
     #[test]
     fn move_to_another_folder_rebinds_by_file_id() {
-        let (dir, store) = store();
+        let (dir, store, _follow) = store_with_follow(true);
         let src_dir = dir.path().join("src");
         let dst_dir = dir.path().join("dst");
         fs::create_dir(&src_dir).unwrap();
@@ -860,14 +899,13 @@ mod tests {
 
     #[test]
     fn recreate_same_path_does_not_keep_old_tags() {
-        let (dir, store) = store();
+        let (dir, store, _follow) = store_with_follow(false);
         let file = dir.path().join("reuse-inode.bin");
         fs::write(&file, b"first").unwrap();
         store
             .set_metadata(&file, vec!["old".into()], None, Some(5), None)
             .unwrap();
         fs::remove_file(&file).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&file, b"second").unwrap();
 
         let loaded = store.get_metadata(&file).unwrap();
@@ -884,7 +922,7 @@ mod tests {
 
     #[test]
     fn overwrite_same_path_keeps_tags_and_row_count() {
-        let (dir, store) = store();
+        let (dir, store, _follow) = store_with_follow(true);
         let file = dir.path().join("edit.bin");
         fs::write(&file, b"before-edit").unwrap();
         store
@@ -920,7 +958,9 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(1),
-            birth_ms: Some(10),
+            origin_path: Some("/tmp/a".into()),
+            birth_ns: Some(10),
+            updated_at_ms: 1,
             partial_hash: Some("abc".into()),
             full_hash: None,
         };
@@ -930,18 +970,19 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(2),
-            created_ms: Some(10),
+            created_ns: Some(10),
             partial_hash: None,
             full_hash: None,
             dataless: true,
             stable_volume_id: true,
         };
         assert!(same_identity(&record, &fingerprint));
+        assert!(path_still_bound(&record, &fingerprint));
     }
 
     #[test]
     fn file_id_match_without_partial_hash_match_does_not_rebind() {
-        let (dir, store) = store();
+        let (dir, store, _follow) = store_with_follow(true);
         let original = dir.path().join("before.bin");
         fs::write(&original, b"original-bytes").unwrap();
         store
@@ -1054,7 +1095,9 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(1),
-            birth_ms: Some(100),
+            origin_path: Some("/tmp/a".into()),
+            birth_ns: Some(100),
+            updated_at_ms: 1,
             partial_hash: Some("abc".into()),
             full_hash: None,
         };
@@ -1064,7 +1107,7 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(2),
-            created_ms: Some(200),
+            created_ns: Some(200),
             partial_hash: Some("abc".into()),
             full_hash: None,
             dataless: false,
@@ -1082,7 +1125,9 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(1),
-            birth_ms: None,
+            origin_path: Some("/tmp/old".into()),
+            birth_ns: None,
+            updated_at_ms: 1,
             partial_hash: Some("abc".into()),
             full_hash: None,
         };
@@ -1092,7 +1137,7 @@ mod tests {
             volume_id: Some("vol".into()),
             size: 4,
             modified_ms: Some(1),
-            created_ms: Some(100),
+            created_ns: Some(100),
             partial_hash: Some("abc".into()),
             full_hash: None,
             dataless: false,
@@ -1150,6 +1195,139 @@ mod tests {
             .set_full_hash_for_path(&file, Some("deadbeef".into()))
             .unwrap();
         assert_eq!(after.fingerprint.full_hash.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn non_apfs_rename_does_not_follow_file_id() {
+        let (dir, store, _follow) = store_with_follow(false);
+        let original = dir.path().join("before.bin");
+        fs::write(&original, b"same-bytes").unwrap();
+        store
+            .set_metadata(&original, vec!["keep".into()], None, Some(5), None)
+            .unwrap();
+        let renamed = dir.path().join("after.bin");
+        fs::rename(&original, &renamed).unwrap();
+
+        let loaded = store.rebind(&renamed).unwrap();
+        assert!(!loaded.rebound);
+        assert!(loaded.tags.is_empty());
+        assert!(!loaded.candidates.is_empty());
+        store
+            .set_metadata(&renamed, vec!["new".into()], None, Some(1), None)
+            .unwrap();
+        assert_eq!(store.file_row_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn non_apfs_overwrite_same_path_creates_new_row() {
+        let (dir, store, _follow) = store_with_follow(false);
+        let file = dir.path().join("edit.bin");
+        fs::write(&file, b"before-edit").unwrap();
+        store
+            .set_metadata(&file, vec!["keep".into()], None, Some(4), None)
+            .unwrap();
+        fs::write(&file, b"after-edit-changed").unwrap();
+
+        let loaded = store.get_metadata(&file).unwrap();
+        assert!(loaded.tags.is_empty());
+        assert!(!loaded.candidates.is_empty());
+        store
+            .set_metadata(&file, vec!["new".into()], None, Some(1), None)
+            .unwrap();
+        assert_eq!(store.file_row_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn set_after_rename_keeps_old_metadata_without_rebind() {
+        let (dir, store, _follow) = store_with_follow(true);
+        let original = dir.path().join("before.jpg");
+        fs::write(&original, b"same-bytes").unwrap();
+        store
+            .set_metadata(
+                &original,
+                vec!["keep".into()],
+                Some("note".into()),
+                Some(5),
+                None,
+            )
+            .unwrap();
+        let renamed = dir.path().join("after.jpg");
+        fs::rename(&original, &renamed).unwrap();
+
+        let saved = store
+            .set_metadata(
+                &renamed,
+                vec!["keep".into()],
+                Some("note".into()),
+                Some(5),
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.tags, vec!["keep".to_string()]);
+        assert_eq!(saved.notes.as_deref(), Some("note"));
+        assert_eq!(store.file_row_count().unwrap(), 1);
+        assert_eq!(
+            store.get_metadata(&renamed).unwrap().tags,
+            vec!["keep".to_string()]
+        );
+    }
+
+    #[test]
+    fn missing_rows_with_same_origin_hash_and_metadata_are_merged() {
+        let (dir, store, _follow) = store_with_follow(false);
+        let file = dir.path().join("repeat.bin");
+        fs::write(&file, b"same-bytes").unwrap();
+        store
+            .set_metadata(
+                &file,
+                vec!["keep".into()],
+                Some("note".into()),
+                Some(2),
+                None,
+            )
+            .unwrap();
+
+        for index in 0..3 {
+            let replacement = dir.path().join(format!("repeat.bin.tmp-{index}"));
+            fs::write(&replacement, b"same-bytes").unwrap();
+            fs::rename(&replacement, &file).unwrap();
+            store
+                .set_metadata(
+                    &file,
+                    vec!["keep".into()],
+                    Some("note".into()),
+                    Some(2),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 1);
+        assert_eq!(store.file_row_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn get_returns_at_most_ten_newest_candidates() {
+        let (dir, store, _follow) = store_with_follow(false);
+        for index in 0..12 {
+            let path = dir.path().join(format!("old-{index}.bin"));
+            fs::write(&path, b"shared-candidate-bytes").unwrap();
+            store
+                .set_metadata(&path, vec![format!("tag-{index}")], None, Some(1), None)
+                .unwrap();
+            fs::remove_file(&path).unwrap();
+        }
+
+        let current = dir.path().join("final.bin");
+        fs::write(&current, b"shared-candidate-bytes").unwrap();
+        let preview = store.get_metadata(&current).unwrap();
+        assert_eq!(preview.candidates.len(), 10);
+        let returned: Vec<i64> = preview.candidates.iter().map(|c| c.id).collect();
+        let mut newest = returned.clone();
+        newest.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(returned, newest);
+        assert_eq!(store.file_row_count().unwrap(), 12);
     }
 
     #[test]

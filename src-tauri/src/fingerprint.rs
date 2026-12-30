@@ -19,7 +19,7 @@ pub struct FileFingerprint {
     pub volume_id: Option<String>,
     pub size: u64,
     pub modified_ms: Option<u64>,
-    pub created_ms: Option<u64>,
+    pub created_ns: Option<u64>,
     pub partial_hash: Option<String>,
     pub full_hash: Option<String>,
     pub dataless: bool,
@@ -84,7 +84,7 @@ pub fn compute_fingerprint_with_chunk(
             volume_id: volume_id_of(&resolved, &meta),
             size: meta.len(),
             modified_ms: modified_ms(&meta),
-            created_ms: created_ms(&meta),
+            created_ns: created_ns(&meta),
             partial_hash,
             full_hash: None,
             dataless: false,
@@ -113,7 +113,7 @@ fn fingerprint_without_content(
             volume_id: volume_id_of(&stored_path, meta),
             size: meta.len(),
             modified_ms: modified_ms(meta),
-            created_ms: created_ms(meta),
+            created_ns: created_ns(meta),
             partial_hash: None,
             full_hash: None,
             dataless,
@@ -233,11 +233,11 @@ fn modified_ms(meta: &Metadata) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-fn created_ms(meta: &Metadata) -> Option<u64> {
+fn created_ns(meta: &Metadata) -> Option<u64> {
     meta.created()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
+        .map(|d| d.as_nanos() as u64)
 }
 
 fn file_id_of(path: &Path, meta: &Metadata) -> Option<u64> {
@@ -283,7 +283,74 @@ fn volume_id_of(path: &Path, meta: &Metadata) -> Option<String> {
 }
 
 fn volume_id_is_stable(path: &Path, meta: &Metadata) -> bool {
-    volume_id_of(path, meta).is_some()
+    if volume_id_of(path, meta).is_none() {
+        return false;
+    }
+    file_id_follow_enabled(path)
+}
+
+fn file_id_follow_enabled(path: &Path) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(forced) = file_id_follow_override() {
+            return forced;
+        }
+    }
+    filesystem_is_apfs(path)
+}
+
+fn filesystem_is_apfs(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_filesystem_type(path).as_deref() == Some("apfs")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_filesystem_type(path: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = unsafe { std::mem::zeroed::<libc::statfs>() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(buf.f_fstypename.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FILE_ID_FOLLOW_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn file_id_follow_override() -> Option<bool> {
+    FILE_ID_FOLLOW_OVERRIDE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub struct FileIdFollowGuard;
+
+#[cfg(test)]
+impl Drop for FileIdFollowGuard {
+    fn drop(&mut self) {
+        FILE_ID_FOLLOW_OVERRIDE.with(|value| value.set(None));
+    }
+}
+
+#[cfg(test)]
+pub fn override_file_id_follow(enabled: bool) -> FileIdFollowGuard {
+    FILE_ID_FOLLOW_OVERRIDE.with(|value| value.set(Some(enabled)));
+    FileIdFollowGuard
 }
 
 pub fn volume_is_mounted(volume_id: &str) -> bool {
