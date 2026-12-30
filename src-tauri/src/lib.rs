@@ -3,8 +3,12 @@ mod cache;
 mod commands;
 mod error;
 mod file_kind;
+mod fingerprint;
 mod folder;
 mod media;
+mod meta_commands;
+mod meta_db;
+mod metadata;
 mod state;
 #[cfg(test)]
 mod thumb_gate;
@@ -75,6 +79,7 @@ pub fn run() {
             app.asset_protocol_scope()
                 .allow_directory(&state.cache_dir, true)?;
             app.manage(state);
+            metadata::install(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -87,6 +92,12 @@ pub fn run() {
             commands::request_thumbnail,
             commands::probe_cloud_files,
             commands::cache_directory,
+            meta_commands::metadata_db_path,
+            meta_commands::upsert_file_fingerprint,
+            meta_commands::get_file_metadata,
+            meta_commands::set_file_metadata,
+            meta_commands::rebind_file_metadata,
+            meta_commands::set_file_full_hash,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

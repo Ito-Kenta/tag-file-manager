@@ -12,6 +12,8 @@ pub enum AppError {
     PermissionDenied,
     #[error("フォルダではありません")]
     NotADirectory,
+    #[error("選択したフォルダの外は開けません")]
+    Forbidden,
     #[error("{0}")]
     Io(String),
 }
@@ -24,6 +26,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::PermissionDenied => "permission_denied",
             Self::NotADirectory => "not_a_directory",
+            Self::Forbidden => "forbidden",
             Self::Io(_) => "io",
         }
     }
