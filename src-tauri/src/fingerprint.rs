@@ -22,6 +22,7 @@ pub struct FileFingerprint {
     pub partial_hash: Option<String>,
     pub full_hash: Option<String>,
     pub dataless: bool,
+    pub stable_volume_id: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +86,7 @@ pub fn compute_fingerprint_with_chunk(
             partial_hash,
             full_hash: None,
             dataless: false,
+            stable_volume_id: volume_id_is_stable(&resolved, &meta),
         },
         bytes_read,
     ))
@@ -112,6 +114,7 @@ fn fingerprint_without_content(
             partial_hash: None,
             full_hash: None,
             dataless,
+            stable_volume_id: volume_id_is_stable(&stored_path, meta),
         },
         0,
     ))
@@ -253,8 +256,10 @@ fn volume_id_of(path: &Path, meta: &Metadata) -> Option<String> {
         if let Some(uuid) = macos_volume_uuid(path) {
             return Some(uuid);
         }
+        let _ = meta;
+        None
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::fs::MetadataExt;
         let _ = path;
@@ -265,6 +270,70 @@ fn volume_id_of(path: &Path, meta: &Metadata) -> Option<String> {
         let _ = (path, meta);
         None
     }
+}
+
+fn volume_id_is_stable(path: &Path, meta: &Metadata) -> bool {
+    volume_id_of(path, meta).is_some()
+}
+
+pub fn volume_is_mounted(volume_id: &str) -> bool {
+    mounted_volume_ids()
+        .map(|ids| ids.iter().any(|id| id == volume_id))
+        .unwrap_or(false)
+}
+
+fn mounted_volume_ids() -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_mounted_volume_ids()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_mounted_volume_ids()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_mounted_volume_ids() -> Option<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut ids = Vec::new();
+    for line in mountinfo.lines() {
+        let Some(mount_point) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        let decoded = mount_point.replace("\\040", " ");
+        if let Ok(meta) = fs::metadata(&decoded) {
+            let id = format!("{:x}", meta.dev());
+            if !ids.iter().any(|existing| existing == &id) {
+                ids.push(id);
+            }
+        }
+    }
+    Some(ids)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mounted_volume_ids() -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut roots = vec![PathBuf::from("/")];
+    if let Ok(entries) = fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            roots.push(entry.path());
+        }
+    }
+    for root in roots {
+        if let Some(uuid) = macos_volume_uuid(&root) {
+            if !ids.iter().any(|existing| existing == &uuid) {
+                ids.push(uuid);
+            }
+        }
+    }
+    Some(ids)
 }
 
 #[cfg(target_os = "macos")]

@@ -79,9 +79,7 @@ pub fn run() {
             app.asset_protocol_scope()
                 .allow_directory(&state.cache_dir, true)?;
             app.manage(state);
-            let metadata_store =
-                metadata::MetadataStore::open_default().map_err(|e| e.to_string())?;
-            app.manage(metadata_store);
+            metadata::install(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -2,7 +2,7 @@ use crate::error::AppError;
 use crate::fingerprint::FileFingerprint;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: i32 = 1;
@@ -26,10 +26,7 @@ CREATE TABLE IF NOT EXISTS files (
     updated_at_ms INTEGER NOT NULL
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_files_volume_file
-    ON files(volume_id, file_id)
-    WHERE volume_id IS NOT NULL AND file_id IS NOT NULL;
-
+CREATE INDEX IF NOT EXISTS idx_files_volume_file ON files(volume_id, file_id);
 CREATE INDEX IF NOT EXISTS idx_files_partial_hash ON files(partial_hash);
 CREATE INDEX IF NOT EXISTS idx_files_last_path ON files(last_path);
 
@@ -75,7 +72,6 @@ pub struct StoredMetadata {
 
 pub struct MetaDb {
     conn: Connection,
-    path: PathBuf,
 }
 
 impl MetaDb {
@@ -86,10 +82,7 @@ impl MetaDb {
         let conn = Connection::open(path).map_err(db_err)?;
         configure(&conn)?;
         migrate(&conn)?;
-        let db = Self {
-            conn,
-            path: path.to_path_buf(),
-        };
+        let db = Self { conn };
         if db.schema_version()? != SCHEMA_VERSION {
             return Err(AppError::Io("スキーマバージョンが一致しません".into()));
         }
@@ -97,10 +90,6 @@ impl MetaDb {
             return Err(AppError::Io("full_hash 列がありません".into()));
         }
         Ok(db)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn schema_version(&self) -> Result<i32, AppError> {
@@ -133,10 +122,36 @@ impl MetaDb {
         Ok(value)
     }
 
+    pub fn with_read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        f(&self.conn)
+    }
+
+    #[cfg(test)]
+    pub fn file_row_count(&self) -> Result<i64, AppError> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .map_err(db_err)
+    }
+
     #[cfg(test)]
     pub fn find_by_path(&self, path: &str) -> Result<Option<FileRecord>, AppError> {
         find_by_path(&self.conn, path)
     }
+}
+
+#[cfg(test)]
+fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
+    conn.query_row(
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE last_path = ?1",
+        params![path],
+        row_to_record,
+    )
+    .optional()
+    .map_err(db_err)
 }
 
 pub fn find_by_id(conn: &Connection, id: i64) -> Result<Option<FileRecord>, AppError> {
@@ -148,26 +163,6 @@ pub fn find_by_id(conn: &Connection, id: i64) -> Result<Option<FileRecord>, AppE
     )
     .optional()
     .map_err(db_err)
-}
-
-pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
-    find_by_path(conn, path)
-}
-
-pub fn find_by_volume_file_tx(
-    conn: &Connection,
-    volume_id: &str,
-    file_id: u64,
-) -> Result<Option<FileRecord>, AppError> {
-    find_by_volume_file(conn, volume_id, file_id)
-}
-
-pub fn find_by_partial_hash_tx(
-    conn: &Connection,
-    partial_hash: &str,
-    size: u64,
-) -> Result<Vec<FileRecord>, AppError> {
-    find_by_partial_hash(conn, partial_hash, size)
 }
 
 pub fn load_metadata_tx(conn: &Connection, file_row_id: i64) -> Result<StoredMetadata, AppError> {
@@ -260,6 +255,15 @@ pub fn upsert_fingerprint(
         ensure_metadata_row(tx, id)?;
         Ok(id)
     }
+}
+
+pub fn mark_missing(tx: &Transaction<'_>, file_row_id: i64) -> Result<(), AppError> {
+    tx.execute(
+        "UPDATE files SET last_path = NULL, updated_at_ms = ?1 WHERE id = ?2",
+        params![now_ms(), file_row_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn clear_last_path_except(
@@ -365,53 +369,6 @@ fn ensure_metadata_row(tx: &Transaction<'_>, file_row_id: i64) -> Result<(), App
     Ok(())
 }
 
-fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
-    conn.query_row(
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
-         FROM files WHERE last_path = ?1",
-        params![path],
-        row_to_record,
-    )
-    .optional()
-    .map_err(db_err)
-}
-
-fn find_by_volume_file(
-    conn: &Connection,
-    volume_id: &str,
-    file_id: u64,
-) -> Result<Option<FileRecord>, AppError> {
-    conn.query_row(
-        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
-         FROM files WHERE volume_id = ?1 AND file_id = ?2",
-        params![volume_id, file_id as i64],
-        row_to_record,
-    )
-    .optional()
-    .map_err(db_err)
-}
-
-fn find_by_partial_hash(
-    conn: &Connection,
-    partial_hash: &str,
-    size: u64,
-) -> Result<Vec<FileRecord>, AppError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
-             FROM files WHERE partial_hash = ?1 AND size = ?2",
-        )
-        .map_err(db_err)?;
-    let rows = stmt
-        .query_map(params![partial_hash, size as i64], row_to_record)
-        .map_err(db_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(db_err)?);
-    }
-    Ok(out)
-}
-
 fn load_metadata(conn: &Connection, file_row_id: i64) -> Result<StoredMetadata, AppError> {
     let (notes, rating, source_url) = conn
         .query_row(
@@ -510,6 +467,26 @@ mod tests {
         assert!(err.is_err());
         let found = db.find_by_path("/tmp/a").unwrap();
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn marking_missing_keeps_the_row() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(last_path, size, created_at_ms, updated_at_ms)
+                 VALUES ('/tmp/keep', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            mark_missing(tx, tx.last_insert_rowid())?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.file_row_count().unwrap(), 1);
+        assert!(db.find_by_path("/tmp/keep").unwrap().is_none());
     }
 
     #[test]
