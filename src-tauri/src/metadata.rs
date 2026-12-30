@@ -271,20 +271,24 @@ impl MetadataStore {
     }
 
     pub fn bound_under(&self, prefix: &str) -> Result<Vec<FileRecord>, AppError> {
+        let prefix = normalize_watch_path(Path::new(prefix));
+        let prefix = prefix.to_string_lossy();
         let db = self.db.lock().expect("metadata db lock");
-        db.with_read(|conn| find_bound_under_tx(conn, prefix))
+        db.with_read(|conn| find_bound_under_tx(conn, prefix.as_ref()))
     }
 
     pub fn mark_absent_path(&self, path: &str, is_dir: bool) -> Result<Vec<String>, AppError> {
-        if fs::symlink_metadata(path).is_ok() {
+        let normalized = normalize_watch_path(Path::new(path));
+        let normalized = normalized.to_string_lossy().into_owned();
+        if fs::symlink_metadata(&normalized).is_ok() {
             return Ok(Vec::new());
         }
         let rows = if is_dir {
-            self.bound_under(path)?
+            self.bound_under(&normalized)?
         } else {
-            self.bound_under(path)?
+            self.bound_under(&normalized)?
                 .into_iter()
-                .filter(|row| row.last_path.as_deref() == Some(path))
+                .filter(|row| row.last_path.as_deref() == Some(normalized.as_str()))
                 .collect()
         };
         let mut changed = Vec::new();
@@ -718,6 +722,36 @@ fn fingerprint_differs(record: &FileRecord, fingerprint: &FileFingerprint) -> bo
         || record.modified_ms != fingerprint.modified_ms
         || record.partial_hash != fingerprint.partial_hash
         || record.last_path.as_deref() != Some(fingerprint.path.as_str())
+}
+
+/// Resolve a watch path to the same canonical form stored in the metadata DB.
+/// Deleted files cannot be canonicalized directly, so the nearest existing
+/// ancestor is resolved and the missing suffix is appended. This matters on
+/// macOS, where `/var` is a symlink to `/private/var`.
+pub fn normalize_watch_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut current = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while let Some(name) = current.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            let mut resolved = canonical_parent;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        current = parent.to_path_buf();
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]

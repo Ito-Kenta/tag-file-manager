@@ -2,7 +2,7 @@ use super::scan::{path_is_under_root, snapshot_tree};
 use super::{FsChangeDto, FsChangeKind, FsWatchBatchDto};
 use crate::metadata::{MetadataRuntime, MetadataStore};
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -210,10 +210,10 @@ fn reconcile_root(
     store: &MetadataStore,
     root: &str,
 ) -> Result<Vec<String>, crate::error::AppError> {
-    let root_path = PathBuf::from(root);
+    let root_path = crate::metadata::normalize_watch_path(Path::new(root));
     let snapshot = snapshot_tree(&root_path).unwrap_or_default();
     let existing: BTreeSet<String> = snapshot.iter().map(|entry| entry.path.clone()).collect();
-    let bound = store.bound_under(root)?;
+    let bound = store.bound_under(&root_path.to_string_lossy())?;
     let mut changed = BTreeSet::new();
     let mut missing_file_ids = BTreeSet::new();
 
@@ -426,7 +426,8 @@ mod tests {
         assert_eq!(db.missing_row_count_for_test().unwrap(), 1);
         let missing_id = {
             // The original row stays; last_path is cleared.
-            let record = db.find_by_path(&file.to_string_lossy()).unwrap();
+            let stored = crate::metadata::normalize_watch_path(&file);
+            let record = db.find_by_path(&stored.to_string_lossy()).unwrap();
             assert!(record.is_none());
             db.missing_row_count_for_test().unwrap()
         };
@@ -451,7 +452,8 @@ mod tests {
             .unwrap();
         let row_id = {
             let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
-            db.find_by_path(&file.to_string_lossy())
+            let stored = crate::metadata::normalize_watch_path(&file);
+            db.find_by_path(&stored.to_string_lossy())
                 .unwrap()
                 .unwrap()
                 .id
@@ -515,6 +517,41 @@ mod tests {
         assert!(changed.iter().any(|path| path.ends_with("moved.mov")
             || path.ends_with("clip.mov")
             || path.ends_with("gone.jpg")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_marks_missing_through_symlinked_parent() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let db_path = dir.path().join("metadata.sqlite");
+        let store = MetadataStore::open(&db_path).unwrap();
+        let file = link.join("gone.jpg");
+        fs::write(&file, b"photo").unwrap();
+        store
+            .set_metadata(&file, vec!["残す".into()], None, Some(3), None)
+            .unwrap();
+        fs::remove_file(&file).unwrap();
+
+        apply_watch_batch(
+            &store,
+            &batch(
+                &link,
+                vec![change(&file, FsChangeKind::Removed, None, false)],
+            ),
+        )
+        .unwrap();
+
+        let db = crate::meta_db::MetaDb::open(&db_path).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 1);
+        let stored = crate::metadata::normalize_watch_path(&file);
+        assert!(db
+            .find_by_path(&stored.to_string_lossy())
+            .unwrap()
+            .is_none());
     }
 
     #[test]
