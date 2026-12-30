@@ -1,12 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FileGrid } from "./components/FileGrid";
+import { Inspector } from "./components/Inspector";
+import { PaneSplitter } from "./components/PaneSplitter";
 import { PreviewOverlay } from "./components/PreviewOverlay";
 import { Sidebar } from "./components/Sidebar";
+import { Toolbar } from "./components/Toolbar";
+import {
+  DEMO_ENTRIES,
+  DEMO_RESOLUTIONS,
+  DEMO_ROOT,
+  DEMO_THUMBS,
+  demoPreviewSrc,
+} from "./demo/library";
 import { diffVisibleThumbnails, isCurrentLoad, sidebarInstanceKey } from "./lib/browser";
 import { canOpenPreview, listingMessage } from "./lib/fileKind";
-import { folderTitle, isTauriRuntime } from "./lib/paths";
+import { clampThumbSize, THUMB_SIZE_DEFAULT } from "./lib/layout";
+import { mediaSrc } from "./lib/mediaSrc";
+import {
+  browserStorage,
+  clampPreferredPaneWidths,
+  displayPaneWidths,
+  loadPreferredPaneWidths,
+  savePaneWidths,
+  type PaneWidths,
+} from "./lib/panes";
+import { isTauriRuntime } from "./lib/paths";
+import { DEFAULT_SORT, nextSortState, sortEntries, type SortKey, type SortState } from "./lib/sort";
 import type {
   DirEntry,
   ListDirectoryResponse,
@@ -14,23 +35,71 @@ import type {
 } from "./lib/types";
 import { isCommandError } from "./lib/types";
 
+const THUMB_SIZE_KEY = "tfm.thumbSize";
+
+function readThumbSize(): number {
+  const raw = browserStorage()?.getItem(THUMB_SIZE_KEY);
+  return clampThumbSize(raw ? Number(raw) : THUMB_SIZE_DEFAULT);
+}
+
+function applyThemeFromQuery() {
+  const theme = new URLSearchParams(window.location.search).get("theme");
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.dataset.theme = theme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+}
+
 export default function App() {
-  const [root, setRoot] = useState<string | null>(null);
-  const [currentPath, setCurrentPath] = useState<string | null>(null);
-  const [parentPath, setParentPath] = useState<string | null>(null);
-  const [entries, setEntries] = useState<DirEntry[]>([]);
+  const demo = !isTauriRuntime();
+  const [root, setRoot] = useState<string | null>(demo ? DEMO_ROOT : null);
+  const [currentPath, setCurrentPath] = useState<string | null>(
+    demo ? DEMO_ROOT : null,
+  );
+  const [entries, setEntries] = useState<DirEntry[]>(demo ? DEMO_ENTRIES : []);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [preview, setPreview] = useState<DirEntry | null>(null);
-  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>(
+    demo ? DEMO_THUMBS : {},
+  );
+  const [thumbSize, setThumbSize] = useState(readThumbSize);
+  const [sort, setSort] = useState<SortState>(DEFAULT_SORT);
+  const [preferredPanes, setPreferredPanes] = useState<PaneWidths>(() =>
+    loadPreferredPaneWidths(browserStorage()),
+  );
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const panes = displayPaneWidths(preferredPanes, windowWidth);
+  const [resolution, setResolution] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
   const generationRef = useRef(0);
   const loadIdRef = useRef(0);
   const requestedRef = useRef(new Set<string>());
   const tokenRef = useRef(0);
   const pathTokensRef = useRef(new Map<string, number>());
 
+  const sortedEntries = useMemo(() => sortEntries(entries, sort), [entries, sort]);
+  const selectedEntry =
+    sortedEntries.find((entry) => entry.path === selectedPath) ?? null;
+  const inspectorResolution = !selectedEntry
+    ? null
+    : demo
+      ? (DEMO_RESOLUTIONS[selectedEntry.path] ?? null)
+      : resolution;
+
   const loadFolder = useCallback(async (path: string) => {
+    if (!isTauriRuntime()) {
+      setCurrentPath(path);
+      setEntries(path === DEMO_ROOT ? DEMO_ENTRIES : []);
+      setSelectedPath(null);
+      setPreview(null);
+      setThumbnails(path === DEMO_ROOT ? DEMO_THUMBS : {});
+      return;
+    }
     const loadId = loadIdRef.current + 1;
     loadIdRef.current = loadId;
     setLoading(true);
@@ -53,7 +122,6 @@ export default function App() {
         return;
       }
       setCurrentPath(listing.path);
-      setParentPath(listing.parent);
       setEntries(listing.entries);
       const mediaPaths = listing.entries
         .filter((entry) => entry.kind === "image" || entry.kind === "video")
@@ -87,7 +155,6 @@ export default function App() {
         return;
       }
       setEntries([]);
-      setParentPath(null);
       setCurrentPath(path);
       setErrorCode(isCommandError(error) ? error.code : "io");
     } finally {
@@ -98,6 +165,11 @@ export default function App() {
   }, []);
 
   async function openFolder() {
+    if (!isTauriRuntime()) {
+      setRoot(DEMO_ROOT);
+      await loadFolder(DEMO_ROOT);
+      return;
+    }
     const selected = await open({
       directory: true,
       multiple: false,
@@ -112,6 +184,9 @@ export default function App() {
   }
 
   const requestVisibleThumbnails = useCallback((visible: DirEntry[]) => {
+    if (!isTauriRuntime()) {
+      return;
+    }
     const generation = generationRef.current;
     const diff = diffVisibleThumbnails(requestedRef.current, visible);
     if (diff.cancel.length > 0) {
@@ -158,6 +233,10 @@ export default function App() {
   }
 
   useEffect(() => {
+    applyThemeFromQuery();
+  }, []);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setPreview(null);
@@ -167,15 +246,83 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  if (!isTauriRuntime()) {
-    return (
-      <div className="welcome">
-        <div className="welcome-card">
-          <h1>フォルダブラウザ</h1>
-          <p>この画面は macOS アプリとして起動してください。</p>
-        </div>
-      </div>
-    );
+  useEffect(() => {
+    const onResize = () => {
+      setWindowWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    savePaneWidths(browserStorage(), preferredPanes);
+  }, [preferredPanes]);
+
+  useEffect(() => {
+    browserStorage()?.setItem(THUMB_SIZE_KEY, String(thumbSize));
+  }, [thumbSize]);
+
+  useEffect(() => {
+    if (
+      demo ||
+      !selectedEntry ||
+      (selectedEntry.kind !== "image" && selectedEntry.kind !== "video")
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const src = mediaSrc(selectedEntry.path, "media");
+    if (selectedEntry.kind === "image") {
+      const image = new Image();
+      image.onload = () => {
+        if (!cancelled) {
+          setResolution({ width: image.naturalWidth, height: image.naturalHeight });
+        }
+      };
+      image.onerror = () => {
+        if (!cancelled) {
+          setResolution(null);
+        }
+      };
+      image.src = src;
+    } else {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.onloadedmetadata = () => {
+        if (!cancelled) {
+          setResolution({ width: video.videoWidth, height: video.videoHeight });
+        }
+      };
+      video.onerror = () => {
+        if (!cancelled) {
+          setResolution(null);
+        }
+      };
+      video.src = src;
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [demo, selectedEntry]);
+
+  function resizeSidebar(delta: number) {
+    setPreferredPanes((current) => {
+      const displayed = displayPaneWidths(current, window.innerWidth);
+      return clampPreferredPaneWidths({
+        ...current,
+        sidebar: displayed.sidebar + delta,
+      });
+    });
+  }
+
+  function resizeInspector(delta: number) {
+    setPreferredPanes((current) => {
+      const displayed = displayPaneWidths(current, window.innerWidth);
+      return clampPreferredPaneWidths({
+        ...current,
+        inspector: displayed.inspector - delta,
+      });
+    });
   }
 
   if (!root || !currentPath) {
@@ -197,30 +344,30 @@ export default function App() {
   const message = listingMessage(errorCode, !loading && entries.length === 0);
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      style={{
+        gridTemplateColumns: `${panes.sidebar}px 6px minmax(0, 1fr) 6px ${panes.inspector}px`,
+      }}
+    >
       <Sidebar
         key={sidebarInstanceKey(root)}
         root={root}
         currentPath={currentPath}
         onOpen={(path) => void loadFolder(path)}
       />
+      <PaneSplitter label="サイドバーの幅" onDrag={resizeSidebar} />
       <section className="main">
-        <header className="toolbar">
-          <button className="btn btn-primary" onClick={() => void openFolder()}>
-            フォルダを開く
-          </button>
-          <button
-            className="btn"
-            disabled={!parentPath}
-            onClick={() => parentPath && void loadFolder(parentPath)}
-          >
-            上へ
-          </button>
-          <div style={{ minWidth: 0 }}>
-            <h1>{folderTitle(currentPath)}</h1>
-            <div className="path-label">{currentPath}</div>
-          </div>
-        </header>
+        <Toolbar
+          root={root}
+          currentPath={currentPath}
+          thumbSize={thumbSize}
+          sort={sort}
+          onOpenFolder={() => void openFolder()}
+          onNavigate={(path) => void loadFolder(path)}
+          onThumbSize={(size) => setThumbSize(clampThumbSize(size))}
+          onSort={(key: SortKey) => setSort((current) => nextSortState(current, key))}
+        />
         <div className="content">
           {loading ? (
             <div className="message">読み込み中…</div>
@@ -239,18 +386,28 @@ export default function App() {
             </div>
           ) : (
             <FileGrid
-              entries={entries}
+              entries={sortedEntries}
               selectedPath={selectedPath}
               thumbnails={thumbnails}
-              onSelect={(entry) => setSelectedPath(entry.path)}
+              thumbSize={thumbSize}
+              onSelect={(entry) => {
+                setSelectedPath(entry.path);
+                setResolution(null);
+              }}
               onOpen={openEntry}
               onVisibleEntries={requestVisibleThumbnails}
             />
           )}
         </div>
       </section>
+      <PaneSplitter label="インスペクタの幅" onDrag={resizeInspector} />
+      <Inspector entry={selectedEntry} resolution={inspectorResolution} />
       {preview && (
-        <PreviewOverlay entry={preview} onClose={() => setPreview(null)} />
+        <PreviewOverlay
+          entry={preview}
+          src={demo ? demoPreviewSrc(preview.path) : undefined}
+          onClose={() => setPreview(null)}
+        />
       )}
     </div>
   );

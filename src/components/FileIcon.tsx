@@ -9,8 +9,9 @@ export function FileIcon({ kind, label }: Props) {
   const title = kind === "folder" ? "フォルダ" : label;
   return (
     <svg
-      width="56"
-      height="56"
+      className="file-icon"
+      width="72"
+      height="72"
       viewBox="0 0 56 56"
       role="img"
       aria-label={title}
@@ -22,7 +23,7 @@ export function FileIcon({ kind, label }: Props) {
             fill="var(--accent)"
             opacity="0.9"
           />
-          <path d="M8 21h40v19H8z" fill="var(--bg-selected)" />
+          <path d="M8 21h40v19H8z" fill="var(--folder-body)" />
         </>
       ) : (
         <>

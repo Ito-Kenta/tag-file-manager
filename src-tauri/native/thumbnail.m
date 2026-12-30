@@ -1,6 +1,8 @@
 #import "thumbnail.h"
+#import "thumb_crop.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
@@ -23,6 +25,157 @@ static void ql_cancel_locked_requests(NSArray<QLThumbnailGenerationRequest *> *r
     for (QLThumbnailGenerationRequest *request in requests) {
         [generator cancelRequest:request];
     }
+}
+
+static BOOL tfm_orientation_swaps_axes(int orientation) {
+    return orientation >= 5 && orientation <= 8;
+}
+
+static int tfm_read_orientation(NSURL *url, size_t *pixelWidth, size_t *pixelHeight) {
+    if (pixelWidth) {
+        *pixelWidth = 0;
+    }
+    if (pixelHeight) {
+        *pixelHeight = 0;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (source == NULL) {
+        return 1;
+    }
+    int orientation = 1;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    if (props != NULL) {
+        CFNumberRef orientRef = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+        if (orientRef != NULL) {
+            CFNumberGetValue(orientRef, kCFNumberIntType, &orientation);
+        }
+        CFNumberRef widthRef = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+        CFNumberRef heightRef = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+        if (pixelWidth && widthRef != NULL) {
+            int width = 0;
+            CFNumberGetValue(widthRef, kCFNumberIntType, &width);
+            *pixelWidth = width > 0 ? (size_t)width : 0;
+        }
+        if (pixelHeight && heightRef != NULL) {
+            int height = 0;
+            CFNumberGetValue(heightRef, kCFNumberIntType, &height);
+            *pixelHeight = height > 0 ? (size_t)height : 0;
+        }
+        CFRelease(props);
+    }
+    CFRelease(source);
+    if (orientation < 1 || orientation > 8) {
+        return 1;
+    }
+    return orientation;
+}
+
+static CGImageRef tfm_crop_content(
+    CGImageRef image,
+    CGRect contentRect,
+    double requestedSize,
+    double requestedScale
+) {
+    if (image == NULL) {
+        return NULL;
+    }
+    size_t width = CGImageGetWidth(image);
+    size_t height = CGImageGetHeight(image);
+    if (width == 0 || height == 0) {
+        return CGImageRetain(image);
+    }
+
+    // Scale comes from CGImage pixels / (requested size × scale), not from
+    // contentRect coverage heuristics. Origin stays top-left: contentRect and
+    // CGImageCreateWithImageInRect both treat (0, 0) as the first pixel, y down.
+    TfmPixelRect mapped = tfm_content_rect_to_pixels(
+        contentRect.origin.x,
+        contentRect.origin.y,
+        contentRect.size.width,
+        contentRect.size.height,
+        (double)width,
+        (double)height,
+        requestedSize,
+        requestedScale > 0.0 ? requestedScale : 2.0
+    );
+    if (!mapped.valid) {
+        return CGImageRetain(image);
+    }
+    if (mapped.width >= (double)width - 1.0 && mapped.height >= (double)height - 1.0) {
+        return CGImageRetain(image);
+    }
+
+    CGRect crop = CGRectMake(mapped.x, mapped.y, mapped.width, mapped.height);
+    CGImageRef cropped = CGImageCreateWithImageInRect(image, crop);
+    return cropped != NULL ? cropped : CGImageRetain(image);
+}
+
+static CGImageRef tfm_apply_orientation(CGImageRef image, int orientation) {
+    if (image == NULL) {
+        return NULL;
+    }
+    if (orientation <= 1 || orientation > 8) {
+        return CGImageRetain(image);
+    }
+    CIImage *ciImage = [CIImage imageWithCGImage:image];
+    ciImage = [ciImage imageByApplyingOrientation:orientation];
+    CIContext *context = [CIContext contextWithOptions:nil];
+    CGImageRef oriented = [context createCGImage:ciImage fromRect:ciImage.extent];
+    return oriented != NULL ? oriented : CGImageRetain(image);
+}
+
+static BOOL tfm_is_portrait(size_t width, size_t height) {
+    return height > width;
+}
+
+/// Quick Look usually orients thumbnails, but some JPEG/HEIC files still come back
+/// in sensor orientation. Apply EXIF only when the thumbnail still matches the raw pixels.
+static CGImageRef tfm_correct_thumbnail(CGImageRef image, NSURL *srcURL) {
+    if (image == NULL) {
+        return NULL;
+    }
+    size_t pixelWidth = 0;
+    size_t pixelHeight = 0;
+    int orientation = tfm_read_orientation(srcURL, &pixelWidth, &pixelHeight);
+    size_t thumbWidth = CGImageGetWidth(image);
+    size_t thumbHeight = CGImageGetHeight(image);
+    if (orientation <= 1 || pixelWidth == 0 || pixelHeight == 0) {
+        return CGImageRetain(image);
+    }
+
+    size_t orientedWidth = tfm_orientation_swaps_axes(orientation) ? pixelHeight : pixelWidth;
+    size_t orientedHeight = tfm_orientation_swaps_axes(orientation) ? pixelWidth : pixelHeight;
+    BOOL thumbPortrait = tfm_is_portrait(thumbWidth, thumbHeight);
+    BOOL rawPortrait = tfm_is_portrait(pixelWidth, pixelHeight);
+    BOOL orientedPortrait = tfm_is_portrait(orientedWidth, orientedHeight);
+
+    BOOL shouldApply = NO;
+    if (tfm_orientation_swaps_axes(orientation)) {
+        shouldApply = (thumbPortrait == rawPortrait) && (thumbPortrait != orientedPortrait);
+    }
+
+    if (!shouldApply) {
+        return CGImageRetain(image);
+    }
+    return tfm_apply_orientation(image, orientation);
+}
+
+static BOOL tfm_write_png(CGImageRef image, NSString *dst) {
+    NSString *parent = [dst stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+    NSURL *dstURL = [NSURL fileURLWithPath:dst isDirectory:NO];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
+        (__bridge CFURLRef)dstURL, CFSTR("public.png"), 1, NULL);
+    if (dest == NULL) {
+        return NO;
+    }
+    CGImageDestinationAddImage(dest, image, NULL);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok;
 }
 
 void ql_set_generation(uint64_t generation) {
@@ -68,8 +221,7 @@ int ql_generate_thumbnail(
             initWithFileAtURL:srcURL
                          size:CGSizeMake(size, size)
                         scale:scale > 0 ? scale : 2.0
-          representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail |
-                              QLThumbnailGenerationRequestRepresentationTypeLowQualityThumbnail];
+          representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
         request.iconMode = NO;
 
         [gLock lock];
@@ -115,24 +267,16 @@ int ql_generate_thumbnail(
                                        return;
                                    }
 
-                                   NSString *parent = [dst stringByDeletingLastPathComponent];
-                                   [[NSFileManager defaultManager] createDirectoryAtPath:parent
-                                                            withIntermediateDirectories:YES
-                                                                             attributes:nil
-                                                                                  error:nil];
-
-                                   NSURL *dstURL = [NSURL fileURLWithPath:dst isDirectory:NO];
-                                   CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
-                                       (__bridge CFURLRef)dstURL, CFSTR("public.png"), 1, NULL);
-                                   if (dest == NULL) {
-                                       result = 2;
-                                       dispatch_semaphore_signal(sem);
-                                       return;
+                                   CGImageRef cropped = tfm_crop_content(
+                                       image, representation.contentRect, size, scale > 0 ? scale : 2.0);
+                                   CGImageRef corrected = tfm_correct_thumbnail(cropped, srcURL);
+                                   BOOL ok = corrected != NULL && tfm_write_png(corrected, dst);
+                                   if (corrected != NULL) {
+                                       CGImageRelease(corrected);
                                    }
-
-                                   CGImageDestinationAddImage(dest, image, NULL);
-                                   BOOL ok = CGImageDestinationFinalize(dest);
-                                   CFRelease(dest);
+                                   if (cropped != NULL) {
+                                       CGImageRelease(cropped);
+                                   }
                                    result = ok ? 0 : 2;
                                    dispatch_semaphore_signal(sem);
                                }];
