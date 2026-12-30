@@ -7,6 +7,7 @@ import {
   normalizeSourceUrl,
   payloadIncludesPath,
   removeTag,
+  mergeReloadedDraft,
   toggleRating,
 } from "./metadataApi";
 
@@ -47,6 +48,34 @@ describe("rating helpers", () => {
     expect(toggleRating(null, 4)).toBe(4);
     expect(toggleRating(4, 2)).toBe(2);
     expect(toggleRating(4, 4)).toBeNull();
+  });
+});
+
+describe("reload merge", () => {
+  it("keeps unsaved notes and URL edits when metadata is reloaded", () => {
+    const saved = {
+      tags: ["旅行"],
+      notes: "保存済み",
+      rating: 3,
+      sourceUrl: "https://example.com/a",
+    };
+    const current = {
+      ...saved,
+      notes: "編集中",
+      sourceUrl: "ftp://invalid",
+    };
+    const incoming = {
+      tags: ["更新"],
+      notes: "監視後",
+      rating: 5,
+      sourceUrl: "https://example.com/b",
+    };
+    expect(mergeReloadedDraft(current, saved, incoming)).toEqual({
+      tags: ["更新"],
+      notes: "編集中",
+      rating: 5,
+      sourceUrl: "ftp://invalid",
+    });
   });
 });
 

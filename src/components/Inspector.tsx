@@ -9,6 +9,7 @@ import {
   getFileMetadata,
   isHttpUrl,
   listAllTags,
+  mergeReloadedDraft,
   METADATA_CHANGED_EVENT,
   metadataErrorMessage,
   NOTES_AUTOSAVE_MS,
@@ -82,15 +83,17 @@ function MetadataEditor({ path }: { path: string }) {
   const [saved, setSaved] = useState<MetadataDraft>(EMPTY_DRAFT);
   const [allTags, setAllTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState("");
-  const [activeSuggestion, setActiveSuggestion] = useState(0);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [error, setError] = useState<string | null>(null);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [ready, setReady] = useState(false);
   const draftRef = useRef(draft);
   const savedRef = useRef(saved);
   const aliveRef = useRef(true);
+  const readyRef = useRef(false);
   const saveChain = useRef(Promise.resolve());
-  const persistRef = useRef<(next: MetadataDraft) => Promise<void>>(
+  const persistRef = useRef<(next: MetadataDraft, sourceUrl?: string) => Promise<void>>(
     async () => undefined,
   );
   const reloadRef = useRef<() => Promise<void>>(async () => undefined);
@@ -99,6 +102,7 @@ function MetadataEditor({ path }: { path: string }) {
     () => filterTagSuggestions(allTags, draft.tags, tagInput),
     [allTags, draft.tags, tagInput],
   );
+  const fieldsDisabled = loading || !ready;
 
   function rememberDraft(next: MetadataDraft) {
     draftRef.current = next;
@@ -110,7 +114,11 @@ function MetadataEditor({ path }: { path: string }) {
     setSaved(next);
   }
 
-  async function reload() {
+  function rememberTagInput(next: string) {
+    setTagInput(next);
+  }
+
+  async function reload(preserveEdits: boolean) {
     try {
       const [metadata, tags] = await Promise.all([
         getFileMetadata(path),
@@ -119,13 +127,20 @@ function MetadataEditor({ path }: { path: string }) {
       if (!aliveRef.current) {
         return;
       }
-      const next = draftFromMetadata(metadata);
-      rememberDraft(next);
-      rememberSaved(next);
+      const incoming = draftFromMetadata(metadata);
+      if (preserveEdits && readyRef.current) {
+        rememberDraft(mergeReloadedDraft(draftRef.current, savedRef.current, incoming));
+      } else {
+        rememberDraft(incoming);
+        rememberTagInput("");
+        setActiveSuggestion(-1);
+        setUrlError(null);
+      }
+      rememberSaved(incoming);
       setAllTags(tags);
       setError(null);
-      setUrlError(null);
-      setTagInput("");
+      readyRef.current = true;
+      setReady(true);
     } catch (cause) {
       if (aliveRef.current) {
         setError(metadataErrorMessage(cause));
@@ -137,12 +152,16 @@ function MetadataEditor({ path }: { path: string }) {
     }
   }
 
-  function persist(next: MetadataDraft) {
+  function persist(next: MetadataDraft, sourceUrl = savedRef.current.sourceUrl) {
+    if (!readyRef.current) {
+      return Promise.resolve();
+    }
+    const payload = { ...next, sourceUrl };
     saveChain.current = saveChain.current
       .catch(() => undefined)
       .then(async () => {
         try {
-          const stored = await setFileMetadata(path, next);
+          const stored = await setFileMetadata(path, payload);
           if (!aliveRef.current) {
             return;
           }
@@ -160,10 +179,13 @@ function MetadataEditor({ path }: { path: string }) {
 
   useEffect(() => {
     persistRef.current = persist;
-    reloadRef.current = reload;
+    reloadRef.current = () => reload(true);
   });
 
   function updateDraft(patch: Partial<MetadataDraft>, saveNow: boolean) {
+    if (!readyRef.current) {
+      return;
+    }
     const next = { ...draftRef.current, ...patch };
     rememberDraft(next);
     if (saveNow) {
@@ -173,6 +195,7 @@ function MetadataEditor({ path }: { path: string }) {
 
   useEffect(() => {
     aliveRef.current = true;
+    readyRef.current = false;
     let cancelled = false;
     void Promise.all([getFileMetadata(path), listAllTags()])
       .then(([metadata, tags]) => {
@@ -185,7 +208,10 @@ function MetadataEditor({ path }: { path: string }) {
         setAllTags(tags);
         setError(null);
         setUrlError(null);
-        setTagInput("");
+        rememberTagInput("");
+        setActiveSuggestion(-1);
+        readyRef.current = true;
+        setReady(true);
       })
       .catch((cause: unknown) => {
         if (!cancelled) {
@@ -200,14 +226,17 @@ function MetadataEditor({ path }: { path: string }) {
     return () => {
       cancelled = true;
       aliveRef.current = false;
-      if (draftRef.current.notes !== savedRef.current.notes) {
+      if (
+        readyRef.current &&
+        draftRef.current.notes !== savedRef.current.notes
+      ) {
         void persistRef.current(draftRef.current);
       }
     };
   }, [path]);
 
   useEffect(() => {
-    if (draft.notes === saved.notes) {
+    if (!ready || draft.notes === saved.notes) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -216,7 +245,7 @@ function MetadataEditor({ path }: { path: string }) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [draft.notes, saved.notes]);
+  }, [draft.notes, ready, saved.notes]);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -243,8 +272,8 @@ function MetadataEditor({ path }: { path: string }) {
 
   function commitTag(raw: string) {
     const nextTags = addTag(draftRef.current.tags, raw);
-    setTagInput("");
-    setActiveSuggestion(0);
+    rememberTagInput("");
+    setActiveSuggestion(-1);
     if (nextTags !== draftRef.current.tags) {
       updateDraft({ tags: nextTags }, true);
     }
@@ -255,11 +284,16 @@ function MetadataEditor({ path }: { path: string }) {
   }
 
   async function commitUrl() {
+    if (!readyRef.current) {
+      return;
+    }
     const value = draftRef.current.sourceUrl.trim();
     if (!value) {
       setUrlError(null);
       if (savedRef.current.sourceUrl) {
-        updateDraft({ sourceUrl: "" }, true);
+        const next = { ...draftRef.current, sourceUrl: "" };
+        rememberDraft(next);
+        void persist(next, "");
       }
       return;
     }
@@ -269,7 +303,9 @@ function MetadataEditor({ path }: { path: string }) {
     }
     setUrlError(null);
     if (value !== (savedRef.current.sourceUrl ?? "")) {
-      updateDraft({ sourceUrl: value }, true);
+      const next = { ...draftRef.current, sourceUrl: value };
+      rememberDraft(next);
+      void persist(next, value);
     }
   }
 
@@ -296,6 +332,7 @@ function MetadataEditor({ path }: { path: string }) {
                 type="button"
                 className="tag-remove"
                 aria-label={`${tag}を削除`}
+                disabled={fieldsDisabled}
                 onClick={() => deleteTag(tag)}
               >
                 ×
@@ -307,15 +344,19 @@ function MetadataEditor({ path }: { path: string }) {
             value={tagInput}
             placeholder="タグを追加"
             autoComplete="off"
+            disabled={fieldsDisabled}
             onChange={(event) => {
-              setTagInput(event.target.value);
-              setActiveSuggestion(0);
+              rememberTagInput(event.target.value);
+              setActiveSuggestion(-1);
             }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) {
+                return;
+              }
               if (event.key === "Enter") {
                 event.preventDefault();
                 const chosen =
-                  tagInput.trim() && suggestions[activeSuggestion]
+                  activeSuggestion >= 0 && suggestions[activeSuggestion]
                     ? suggestions[activeSuggestion]
                     : tagInput;
                 commitTag(chosen);
@@ -327,11 +368,13 @@ function MetadataEditor({ path }: { path: string }) {
                 }
               } else if (event.key === "ArrowDown" && suggestions.length > 0) {
                 event.preventDefault();
-                setActiveSuggestion((current) => (current + 1) % suggestions.length);
+                setActiveSuggestion((current) =>
+                  current < 0 ? 0 : (current + 1) % suggestions.length,
+                );
               } else if (event.key === "ArrowUp" && suggestions.length > 0) {
                 event.preventDefault();
-                setActiveSuggestion(
-                  (current) => (current - 1 + suggestions.length) % suggestions.length,
+                setActiveSuggestion((current) =>
+                  current <= 0 ? suggestions.length - 1 : current - 1,
                 );
               }
             }}
@@ -372,6 +415,7 @@ function MetadataEditor({ path }: { path: string }) {
                 className={filled ? "star filled" : "star"}
                 aria-label={`${value}つ星`}
                 aria-pressed={filled}
+                disabled={fieldsDisabled}
                 onClick={() =>
                   updateDraft({ rating: toggleRating(draftRef.current.rating, value) }, true)
                 }
@@ -388,6 +432,7 @@ function MetadataEditor({ path }: { path: string }) {
           id="inspector-notes"
           rows={5}
           value={draft.notes}
+          disabled={fieldsDisabled}
           onChange={(event) => updateDraft({ notes: event.target.value }, false)}
         />
       </div>
@@ -398,6 +443,7 @@ function MetadataEditor({ path }: { path: string }) {
             id="inspector-url"
             value={draft.sourceUrl}
             placeholder="https://"
+            disabled={fieldsDisabled}
             onChange={(event) => {
               setUrlError(null);
               updateDraft({ sourceUrl: event.target.value }, false);
@@ -406,6 +452,9 @@ function MetadataEditor({ path }: { path: string }) {
               void commitUrl();
             }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) {
+                return;
+              }
               if (event.key === "Enter") {
                 event.preventDefault();
                 void commitUrl();
@@ -416,6 +465,7 @@ function MetadataEditor({ path }: { path: string }) {
             <button
               type="button"
               className="url-open"
+              disabled={fieldsDisabled}
               onClick={() => {
                 void openSourceUrl(draft.sourceUrl).catch((cause) => {
                   setError(metadataErrorMessage(cause));

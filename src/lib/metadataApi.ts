@@ -122,8 +122,25 @@ export function draftFromMetadata(metadata: FileMetadata): MetadataDraft {
   return {
     tags: [...metadata.tags],
     notes: metadata.notes ?? "",
-    rating: metadata.rating,
+    rating: metadata.rating === 0 ? null : metadata.rating,
     sourceUrl: metadata.sourceUrl ?? "",
+  };
+}
+
+export function sameTags(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((tag, index) => tag === right[index]);
+}
+
+export function mergeReloadedDraft(
+  current: MetadataDraft,
+  saved: MetadataDraft,
+  incoming: MetadataDraft,
+): MetadataDraft {
+  return {
+    tags: sameTags(current.tags, saved.tags) ? incoming.tags : current.tags,
+    notes: current.notes !== saved.notes ? current.notes : incoming.notes,
+    rating: current.rating !== saved.rating ? current.rating : incoming.rating,
+    sourceUrl: current.sourceUrl !== saved.sourceUrl ? current.sourceUrl : incoming.sourceUrl,
   };
 }
 

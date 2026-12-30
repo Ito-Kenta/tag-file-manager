@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Inspector } from "./Inspector";
@@ -233,6 +233,155 @@ describe("Inspector metadata editor", () => {
     listeners.forEach((handler) => handler({ payload: ["/Photos/a.jpg"] }));
     expect(await screen.findByDisplayValue("監視後のメモ")).toBeTruthy();
     expect(screen.getByText("更新")).toBeTruthy();
+  });
+
+  it("saves a rating even when the URL field has an invalid value", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "ftp://invalid");
+    await user.click(screen.getByLabelText("5つ星"));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({
+          rating: 5,
+          sourceUrl: "https://example.com/a",
+        }),
+      );
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ sourceUrl: "ftp://invalid" }),
+    );
+  });
+
+  it("keeps edited notes when unmounting with an invalid URL", async () => {
+    const user = userEvent.setup();
+    const view = render(<Inspector entry={fileEntry()} resolution={null} />);
+    const url = await screen.findByLabelText("参照元URL");
+    const notes = screen.getByLabelText("ノート");
+    await user.clear(url);
+    await user.type(url, "ftp://invalid");
+    await user.clear(notes);
+    await user.type(notes, "残すメモ");
+    view.unmount();
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({
+          notes: "残すメモ",
+          sourceUrl: "https://example.com/a",
+        }),
+      );
+    });
+  });
+
+  it("ignores IME composition Enter in the tag and URL fields", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const tags = await screen.findByLabelText("タグ");
+    await user.type(tags, "海");
+    fireEvent.keyDown(tags, { key: "Enter", isComposing: true });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ tags: ["旅行", "海"] }),
+    );
+    const url = screen.getByLabelText("参照元URL");
+    await user.clear(url);
+    await user.type(url, "https://example.com/next");
+    fireEvent.keyDown(url, { key: "Enter", isComposing: true });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ sourceUrl: "https://example.com/next" }),
+    );
+  });
+
+  it("adds the typed tag when no suggestion is selected", async () => {
+    const user = userEvent.setup();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_file_metadata") {
+        return metadata({ tags: [] });
+      }
+      if (command === "list_all_tags") {
+        return ["旅行写真"];
+      }
+      if (command === "set_file_metadata") {
+        return metadata({
+          tags: args?.tags,
+          notes: args?.notes ?? null,
+          rating: args?.rating ?? null,
+          sourceUrl: args?.sourceUrl ?? null,
+        });
+      }
+      return undefined;
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const input = await screen.findByLabelText("タグ");
+    await user.type(input, "写真");
+    expect(await screen.findByRole("option", { name: "旅行写真" })).toBeTruthy();
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "set_file_metadata",
+        expect.objectContaining({ tags: ["写真"] }),
+      );
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "set_file_metadata",
+      expect.objectContaining({ tags: ["旅行写真"] }),
+    );
+  });
+
+  it("disables inputs while metadata is loading", async () => {
+    let resolveGet: ((value: unknown) => void) | undefined;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "get_file_metadata") {
+        return new Promise((resolve) => {
+          resolveGet = resolve;
+        });
+      }
+      if (command === "list_all_tags") {
+        return ["旅行"];
+      }
+      return metadata();
+    });
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    expect(await screen.findByLabelText("タグ")).toHaveProperty("disabled", true);
+    expect(screen.getByLabelText("ノート")).toHaveProperty("disabled", true);
+    expect(screen.getByLabelText("参照元URL")).toHaveProperty("disabled", true);
+    expect(screen.getByLabelText("5つ星")).toHaveProperty("disabled", true);
+    resolveGet?.(metadata());
+    await waitFor(() => {
+      expect(screen.getByLabelText("タグ")).toHaveProperty("disabled", false);
+    });
+    expect(screen.getByDisplayValue("既存メモ")).toBeTruthy();
+  });
+
+  it("does not overwrite unsaved notes or tag input on metadata-changed", async () => {
+    const user = userEvent.setup();
+    render(<Inspector entry={fileEntry()} resolution={null} />);
+    const notes = await screen.findByLabelText("ノート");
+    const tags = screen.getByLabelText("タグ");
+    await user.clear(notes);
+    await user.type(notes, "編集中のメモ");
+    await user.type(tags, "入力中");
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "get_file_metadata") {
+        return metadata({ notes: "監視後のメモ", tags: ["更新"] });
+      }
+      if (command === "list_all_tags") {
+        return ["更新"];
+      }
+      return metadata();
+    });
+    listeners.forEach((handler) => handler({ payload: ["/Photos/a.jpg"] }));
+    await waitFor(() => {
+      expect(screen.getByText("更新")).toBeTruthy();
+    });
+    expect(screen.getByDisplayValue("編集中のメモ")).toBeTruthy();
+    expect(screen.getByDisplayValue("入力中")).toBeTruthy();
   });
 
   it("shows a readable error when saving fails", async () => {

@@ -614,7 +614,11 @@ pub fn is_http_url(value: &str) -> bool {
 
 pub fn list_all_tags(conn: &Connection) -> Result<Vec<String>, AppError> {
     let mut stmt = conn
-        .prepare("SELECT name FROM tags ORDER BY name")
+        .prepare(
+            "SELECT DISTINCT tags.name FROM tags
+             INNER JOIN file_tags ON file_tags.tag_id = tags.id
+             ORDER BY tags.name",
+        )
         .map_err(db_err)?;
     let tags = stmt
         .query_map([], |row| row.get::<_, String>(0))
@@ -894,6 +898,30 @@ mod tests {
         assert!(normalize_source_url(Some("ftp://example.com")).is_err());
         assert!(normalize_source_url(Some("https://")).is_err());
         assert!(!is_http_url("file:///tmp/a"));
+        assert!(!is_http_url("https://"));
+        assert!(!is_http_url("http:// example.com"));
+    }
+
+    #[test]
+    fn list_all_tags_returns_only_tags_in_use() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(id, last_path, size, created_at_ms, updated_at_ms)
+                 VALUES (1, '/tmp/a.bin', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            save_metadata(tx, 1, &["旅行".into()], None, None, None)?;
+            tx.execute("INSERT INTO tags(name) VALUES ('未使用')", [])
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .unwrap();
+        let tags = db.with_read(list_all_tags).unwrap();
+        assert_eq!(tags, vec!["旅行".to_string()]);
     }
 
     #[test]
