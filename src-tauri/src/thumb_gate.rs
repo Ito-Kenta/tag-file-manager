@@ -5,6 +5,7 @@ use std::collections::HashSet;
 pub struct NativeThumbGate {
     generation: u64,
     inflight: HashSet<u64>,
+    cancelled_ids: HashSet<u64>,
 }
 
 impl NativeThumbGate {
@@ -12,6 +13,7 @@ impl NativeThumbGate {
         Self {
             generation,
             inflight: HashSet::new(),
+            cancelled_ids: HashSet::new(),
         }
     }
 
@@ -20,17 +22,45 @@ impl NativeThumbGate {
         self.inflight.clear();
     }
 
-    /// Returns false when the request is stale and must not be registered.
+    pub fn cancel_request(&mut self, request_id: u64) {
+        self.cancelled_ids.insert(request_id);
+        self.inflight.remove(&request_id);
+    }
+
+    /// Returns false when the request is stale or was cancelled before registration.
     pub fn try_register(&mut self, request_id: u64, generation: u64) -> bool {
-        if generation != self.generation {
+        if generation != self.generation || self.cancelled_ids.contains(&request_id) {
             return false;
         }
         self.inflight.insert(request_id);
-        generation == self.generation
+        generation == self.generation && !self.cancelled_ids.contains(&request_id)
     }
 
     pub fn is_inflight(&self, request_id: u64) -> bool {
         self.inflight.contains(&request_id)
+    }
+}
+
+/// Token bookkeeping for path-level cancel races.
+#[derive(Debug, Default)]
+pub struct PathCancelGate {
+    latest_token: std::collections::HashMap<String, u64>,
+    cancelled_token: std::collections::HashMap<String, u64>,
+}
+
+impl PathCancelGate {
+    pub fn request(&mut self, path: &str, token: u64) -> bool {
+        self.latest_token.insert(path.to_string(), token);
+        self.cancelled_token
+            .get(path)
+            .is_none_or(|cancelled| token > *cancelled)
+    }
+
+    pub fn cancel(&mut self, path: &str, token: u64) {
+        let entry = self.cancelled_token.entry(path.to_string()).or_insert(0);
+        if token > *entry {
+            *entry = token;
+        }
     }
 }
 
@@ -44,6 +74,14 @@ mod tests {
         gate.set_generation(2);
         assert!(!gate.try_register(10, 1));
         assert!(!gate.is_inflight(10));
+    }
+
+    #[test]
+    fn cancel_before_register_blocks_native_registration() {
+        let mut gate = NativeThumbGate::new(1);
+        gate.cancel_request(42);
+        assert!(!gate.try_register(42, 1));
+        assert!(!gate.is_inflight(42));
     }
 
     #[test]
@@ -61,5 +99,13 @@ mod tests {
         assert!(!gate.is_inflight(1));
         assert!(!gate.try_register(2, 1));
         assert!(gate.try_register(3, 2));
+    }
+
+    #[test]
+    fn cancel_arriving_before_request_start_is_honored() {
+        let mut gate = PathCancelGate::default();
+        gate.cancel("/a.jpg", 4);
+        assert!(!gate.request("/a.jpg", 4));
+        assert!(gate.request("/a.jpg", 5));
     }
 }

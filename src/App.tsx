@@ -27,6 +27,8 @@ export default function App() {
   const generationRef = useRef(0);
   const loadIdRef = useRef(0);
   const requestedRef = useRef(new Set<string>());
+  const tokenRef = useRef(0);
+  const pathTokensRef = useRef(new Map<string, number>());
 
   const loadFolder = useCallback(async (path: string) => {
     const loadId = loadIdRef.current + 1;
@@ -36,6 +38,7 @@ export default function App() {
     setSelectedPath(null);
     setPreview(null);
     requestedRef.current = new Set();
+    pathTokensRef.current = new Map();
     setThumbnails({});
     try {
       const generation = await invoke<number>("cancel_thumbnails");
@@ -52,6 +55,33 @@ export default function App() {
       setCurrentPath(listing.path);
       setParentPath(listing.parent);
       setEntries(listing.entries);
+      const mediaPaths = listing.entries
+        .filter((entry) => entry.kind === "image" || entry.kind === "video")
+        .map((entry) => entry.path);
+      if (mediaPaths.length > 0) {
+        void invoke<Array<{ path: string; dataless: boolean }>>("probe_cloud_files", {
+          paths: mediaPaths,
+        }).then((rows) => {
+          if (!isCurrentLoad(loadId, loadIdRef.current)) {
+            return;
+          }
+          const cloud = new Map(rows.map((row) => [row.path, row.dataless]));
+          setEntries((current) =>
+            current.map((entry) => {
+              const dataless = cloud.get(entry.path);
+              if (dataless === undefined) {
+                return entry;
+              }
+              return {
+                ...entry,
+                dataless,
+                thumbnailEligible: entry.thumbnailEligible && !dataless,
+                previewable: entry.previewable && !dataless,
+              };
+            }),
+          );
+        });
+      }
     } catch (error) {
       if (!isCurrentLoad(loadId, loadIdRef.current)) {
         return;
@@ -85,16 +115,21 @@ export default function App() {
     const generation = generationRef.current;
     const diff = diffVisibleThumbnails(requestedRef.current, visible);
     if (diff.cancel.length > 0) {
-      for (const path of diff.cancel) {
+      const items = diff.cancel.map((path) => {
         requestedRef.current.delete(path);
-      }
-      void invoke("cancel_thumbnail_paths", { paths: diff.cancel });
+        return [path, pathTokensRef.current.get(path) ?? 0] as [string, number];
+      });
+      void invoke("cancel_thumbnail_paths", { items });
     }
     for (const entry of diff.request) {
       requestedRef.current.add(entry.path);
+      const token = tokenRef.current + 1;
+      tokenRef.current = token;
+      pathTokensRef.current.set(entry.path, token);
       void invoke<ThumbnailResponse>("request_thumbnail", {
         path: entry.path,
         generation,
+        token,
       }).then((response) => {
         if (
           generation !== generationRef.current ||

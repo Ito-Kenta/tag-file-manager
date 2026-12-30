@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::file_kind::{can_generate_thumbnail, classify_name};
 use crate::folder::{ensure_within_root, is_dataless_path};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +50,8 @@ pub struct ThumbnailEngine {
     next_request_id: AtomicU64,
     limiter: Semaphore,
     inflight: Mutex<HashMap<PathBuf, u64>>,
-    cancelled_paths: Mutex<HashSet<PathBuf>>,
+    cancelled_tokens: Mutex<HashMap<PathBuf, u64>>,
+    latest_tokens: Mutex<HashMap<PathBuf, u64>>,
 }
 
 impl ThumbnailEngine {
@@ -60,13 +61,15 @@ impl ThumbnailEngine {
             next_request_id: AtomicU64::new(1),
             limiter: Semaphore::new(4),
             inflight: Mutex::new(HashMap::new()),
-            cancelled_paths: Mutex::new(HashSet::new()),
+            cancelled_tokens: Mutex::new(HashMap::new()),
+            latest_tokens: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn bump_generation(&self) -> u64 {
         let next = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.cancelled_paths.lock().expect("cancel lock").clear();
+        self.cancelled_tokens.lock().expect("cancel lock").clear();
+        self.latest_tokens.lock().expect("token lock").clear();
         self.inflight.lock().expect("inflight lock").clear();
         self.set_native_generation(next);
         next
@@ -76,12 +79,16 @@ impl ThumbnailEngine {
         self.generation.load(Ordering::SeqCst)
     }
 
-    pub fn cancel_paths(&self, paths: &[PathBuf]) {
-        let mut cancelled = self.cancelled_paths.lock().expect("cancel lock");
+    pub fn cancel_paths(&self, items: &[(String, u64)]) {
+        let mut cancelled = self.cancelled_tokens.lock().expect("cancel lock");
         let inflight = self.inflight.lock().expect("inflight lock");
-        for path in paths {
-            cancelled.insert(path.clone());
-            if let Some(request_id) = inflight.get(path) {
+        for (path, token) in items {
+            let path = PathBuf::from(path);
+            let entry = cancelled.entry(path.clone()).or_insert(0);
+            if *token > *entry {
+                *entry = *token;
+            }
+            if let Some(request_id) = inflight.get(&path) {
                 self.cancel_native_request(*request_id);
             }
         }
@@ -110,11 +117,12 @@ impl ThumbnailEngine {
         }
     }
 
-    fn is_path_cancelled(&self, path: &Path) -> bool {
-        self.cancelled_paths
+    fn is_token_cancelled(&self, path: &Path, token: u64) -> bool {
+        self.cancelled_tokens
             .lock()
             .expect("cancel lock")
-            .contains(path)
+            .get(path)
+            .is_some_and(|cancelled| token <= *cancelled)
     }
 
     pub async fn request(
@@ -123,15 +131,16 @@ impl ThumbnailEngine {
         cache_dir: PathBuf,
         path: PathBuf,
         generation: u64,
+        token: u64,
     ) -> Result<ThumbnailResponse, AppError> {
-        if generation != self.current_generation() {
+        if generation != self.current_generation() || self.is_token_cancelled(&path, token) {
             return Ok(cancelled());
         }
 
-        self.cancelled_paths
+        self.latest_tokens
             .lock()
-            .expect("cancel lock")
-            .remove(&path);
+            .expect("token lock")
+            .insert(path.clone(), token);
 
         let engine = Arc::clone(self);
         let permit = self
@@ -140,13 +149,13 @@ impl ThumbnailEngine {
             .await
             .map_err(|e| AppError::Io(e.to_string()))?;
 
-        if generation != engine.current_generation() || engine.is_path_cancelled(&path) {
+        if generation != engine.current_generation() || engine.is_token_cancelled(&path, token) {
             drop(permit);
             return Ok(cancelled());
         }
 
         let result = tauri::async_runtime::spawn_blocking(move || {
-            generate_thumbnail_blocking(&engine, &root, &cache_dir, &path, generation)
+            generate_thumbnail_blocking(&engine, &root, &cache_dir, &path, generation, token)
         })
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
@@ -162,13 +171,14 @@ fn generate_thumbnail_blocking(
     cache_dir: &Path,
     path: &Path,
     generation: u64,
+    token: u64,
 ) -> Result<ThumbnailResponse, AppError> {
-    if generation != engine.current_generation() || engine.is_path_cancelled(path) {
+    if generation != engine.current_generation() || engine.is_token_cancelled(path, token) {
         return Ok(cancelled());
     }
 
     let path = ensure_within_root(root, path)?;
-    if engine.is_path_cancelled(&path) {
+    if engine.is_token_cancelled(&path, token) {
         return Ok(cancelled());
     }
     let meta = fs::symlink_metadata(&path).map_err(AppError::from_io)?;
@@ -206,7 +216,7 @@ fn generate_thumbnail_blocking(
         });
     }
 
-    if generation != engine.current_generation() || engine.is_path_cancelled(&path) {
+    if generation != engine.current_generation() || engine.is_token_cancelled(&path, token) {
         return Ok(cancelled());
     }
 
@@ -216,10 +226,15 @@ fn generate_thumbnail_blocking(
         .lock()
         .expect("inflight lock")
         .insert(path.clone(), request_id);
+    if engine.is_token_cancelled(&path, token) {
+        engine.inflight.lock().expect("inflight lock").remove(&path);
+        engine.cancel_native_request(request_id);
+        return Ok(cancelled());
+    }
     let native = generate_native(&path, &dest, request_id, generation);
     engine.inflight.lock().expect("inflight lock").remove(&path);
 
-    if engine.is_path_cancelled(&path) {
+    if engine.is_token_cancelled(&path, token) {
         return Ok(cancelled());
     }
 
@@ -310,6 +325,7 @@ mod tests {
             &default_cache_dir(),
             &file,
             engine.current_generation(),
+            1,
         )
         .unwrap();
         assert_eq!(response.status, ThumbnailStatus::Unavailable);
@@ -325,7 +341,7 @@ mod tests {
         let stale = engine.current_generation();
         engine.bump_generation();
         let response =
-            generate_thumbnail_blocking(&engine, dir.path(), dir.path(), &file, stale).unwrap();
+            generate_thumbnail_blocking(&engine, dir.path(), dir.path(), &file, stale, 1).unwrap();
         assert_eq!(response.status, ThumbnailStatus::Cancelled);
     }
 
@@ -335,15 +351,46 @@ mod tests {
         let file = dir.path().join("photo.jpg");
         fs::write(&file, b"abc").unwrap();
         let engine = ThumbnailEngine::new();
-        engine.cancel_paths(std::slice::from_ref(&file));
+        engine.cancel_paths(&[(file.to_string_lossy().into_owned(), 3)]);
         let response = generate_thumbnail_blocking(
             &engine,
             dir.path(),
             dir.path(),
             &file,
             engine.current_generation(),
+            3,
         )
         .unwrap();
         assert_eq!(response.status, ThumbnailStatus::Cancelled);
+    }
+
+    #[test]
+    fn cancel_before_request_start_is_not_cleared() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("photo.jpg");
+        fs::write(&file, b"abc").unwrap();
+        let engine = ThumbnailEngine::new();
+        engine.cancel_paths(&[(file.to_string_lossy().into_owned(), 8)]);
+        let cancelled = generate_thumbnail_blocking(
+            &engine,
+            dir.path(),
+            dir.path(),
+            &file,
+            engine.current_generation(),
+            8,
+        )
+        .unwrap();
+        assert_eq!(cancelled.status, ThumbnailStatus::Cancelled);
+
+        let retried = generate_thumbnail_blocking(
+            &engine,
+            dir.path(),
+            dir.path(),
+            &file,
+            engine.current_generation(),
+            9,
+        )
+        .unwrap();
+        assert_ne!(retried.status, ThumbnailStatus::Cancelled);
     }
 }

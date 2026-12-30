@@ -10,7 +10,11 @@ mod state;
 mod thumb_gate;
 mod thumbnail;
 
-use media::{plan_media_read, preview_path_allowed, read_planned_bytes};
+use crate::folder::is_dataless_path;
+use media::{
+    media_kind_for_path, plan_media_read, preview_path_allowed, read_planned_bytes,
+    should_reject_cloud_only,
+};
 use state::AppState;
 use tauri::Manager;
 
@@ -81,6 +85,7 @@ pub fn run() {
             commands::cancel_thumbnail_paths,
             commands::current_generation,
             commands::request_thumbnail,
+            commands::probe_cloud_files,
             commands::cache_directory,
         ])
         .run(tauri::generate_context!())
@@ -113,13 +118,21 @@ fn handle_media_request(
         return media_response(403, "text/plain", b"forbidden".to_vec(), &[]);
     }
 
-    let meta = match std::fs::metadata(&path) {
+    let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(_) => return media_response(404, "text/plain", b"not found".to_vec(), &[]),
     };
+    if should_reject_cloud_only(is_dataless_path(Some(&path), &meta)) {
+        return media_response(
+            403,
+            "text/plain",
+            b"cloud-only file is not downloaded".to_vec(),
+            &[],
+        );
+    }
     let total = meta.len();
     let range = request.headers().get("range").and_then(|v| v.to_str().ok());
-    let plan = match plan_media_read(total, range) {
+    let plan = match plan_media_read(total, range, media_kind_for_path(&path)) {
         Ok(plan) => plan,
         Err(()) => {
             return media_response(
@@ -142,7 +155,7 @@ fn handle_media_request(
 
     match read_planned_bytes(&path, &plan) {
         Ok(body) => {
-            if plan.partial {
+            if plan.status == 206 {
                 media_response(
                     206,
                     mime_for(&path),
@@ -156,11 +169,16 @@ fn handle_media_request(
                     ],
                 )
             } else {
+                let length = if plan.reads_entire_file() {
+                    plan.total
+                } else {
+                    plan.len()
+                };
                 media_response(
                     200,
                     mime_for(&path),
                     body,
-                    &[("Content-Length", plan.total.to_string())],
+                    &[("Content-Length", length.to_string())],
                 )
             }
         }

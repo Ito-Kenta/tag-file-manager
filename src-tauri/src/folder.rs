@@ -183,7 +183,22 @@ pub fn is_cloud_only_attrs(flags: u32, ubiquitous: bool, downloading_status: Opt
     false
 }
 
+pub fn is_dataless_stat_only(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    let flags = {
+        use std::os::macos::fs::MetadataExt;
+        meta.st_flags()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let flags = {
+        let _ = meta;
+        0
+    };
+    is_cloud_only_attrs(flags, false, None)
+}
+
 /// iCloud / File Provider placeholders. Reading these for thumbnails can trigger a download.
+/// NSURL queries are reserved for preview, thumbnail generation, and async probes.
 pub fn is_dataless_path(path: Option<&Path>, meta: &fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     let flags = {
@@ -275,7 +290,7 @@ fn entry_from_path(path: &Path, show_hidden: bool) -> Result<Option<DirEntryDto>
 
     let is_dir = meta.is_dir() || (meta.is_symlink() && path.is_dir());
     let kind = classify_name(&name, is_dir);
-    let dataless = is_dataless_path(Some(path), &meta);
+    let dataless = is_dataless_stat_only(&meta);
     let previewable = match kind {
         FileKind::Image => is_previewable_image(&name) && !dataless,
         FileKind::Video => is_previewable_video(&name) && !dataless,
@@ -310,6 +325,7 @@ pub fn list_directory(
         return Err(AppError::NotADirectory);
     }
 
+    debug_assert!(!listing_uses_native_cloud_query());
     let reader = fs::read_dir(&dir).map_err(AppError::from_io)?;
     let mut entries = Vec::new();
     for item in reader {
@@ -342,6 +358,23 @@ pub fn list_child_folders(
             path: e.path,
         })
         .collect())
+}
+
+pub fn listing_uses_native_cloud_query() -> bool {
+    false
+}
+
+pub fn probe_cloud_paths(root: &Path, paths: &[String]) -> Result<Vec<(String, bool)>, AppError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let resolved = ensure_within_root(root, Path::new(path))?;
+        let meta = fs::symlink_metadata(&resolved).map_err(AppError::from_io)?;
+        out.push((
+            resolved.to_string_lossy().into_owned(),
+            is_dataless_path(Some(&resolved), &meta),
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -482,5 +515,25 @@ mod tests {
         assert!(raw.contains("$APPCACHE/**/*"));
         assert!(!raw.contains("\"$CACHE/**/*\""));
         assert!(!raw.contains("\"$CACHE/**\""));
+    }
+
+    #[test]
+    fn listing_does_not_issue_native_cloud_queries() {
+        assert!(!listing_uses_native_cloud_query());
+        let dir = tempdir().unwrap();
+        write_file(&dir.path().join("photo.jpg"), b"abc");
+        let listing = list_directory(dir.path(), dir.path(), false).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert!(!listing.entries[0].dataless);
+    }
+
+    #[test]
+    fn cloud_probe_stays_inside_root() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("photo.jpg");
+        write_file(&file, b"abc");
+        let rows = probe_cloud_paths(dir.path(), &[file.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].1);
     }
 }

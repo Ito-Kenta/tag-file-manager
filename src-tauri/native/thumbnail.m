@@ -7,12 +7,14 @@
 
 static NSMutableDictionary<NSNumber *, QLThumbnailGenerationRequest *> *gRequests;
 static NSMutableDictionary<NSNumber *, NSNumber *> *gRequestGeneration;
+static NSMutableSet<NSNumber *> *gCancelledIds;
 static NSLock *gLock;
 static uint64_t gGeneration = 1;
 
 __attribute__((constructor)) static void ql_init(void) {
     gRequests = [NSMutableDictionary dictionary];
     gRequestGeneration = [NSMutableDictionary dictionary];
+    gCancelledIds = [NSMutableSet set];
     gLock = [[NSLock alloc] init];
 }
 
@@ -49,7 +51,7 @@ int ql_generate_thumbnail(
         NSNumber *key = @(request_id);
 
         [gLock lock];
-        BOOL stale = generation != gGeneration;
+        BOOL stale = generation != gGeneration || [gCancelledIds containsObject:key];
         [gLock unlock];
         if (stale) {
             return 1;
@@ -71,7 +73,8 @@ int ql_generate_thumbnail(
         request.iconMode = NO;
 
         [gLock lock];
-        if (generation != gGeneration) {
+        if (generation != gGeneration || [gCancelledIds containsObject:key]) {
+            [gCancelledIds removeObject:key];
             [gLock unlock];
             return 1;
         }
@@ -142,6 +145,7 @@ int ql_generate_thumbnail(
 void ql_cancel_thumbnail(uint64_t request_id) {
     NSNumber *key = @(request_id);
     [gLock lock];
+    [gCancelledIds addObject:key];
     QLThumbnailGenerationRequest *request = gRequests[key];
     [gRequests removeObjectForKey:key];
     [gRequestGeneration removeObjectForKey:key];

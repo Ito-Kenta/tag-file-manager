@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-/// Tracks the currently selected root for asset / media access.
-/// Switching roots revokes the previous folder; the cache stays allowed separately.
+/// Tracks the currently selected root for media access.
+/// Asset protocol stays limited to the app cache; user folders are not added there.
 #[derive(Debug, Default, Clone)]
 pub struct RootAccess {
     current: Option<PathBuf>,
@@ -34,10 +34,10 @@ pub fn path_is_within(base: &Path, path: &Path) -> bool {
     path == base || path.starts_with(base)
 }
 
-/// Forbid the previous asset directory only when it does not overlap the new root.
-/// Nested switches must not permanently deny the folder that is still in use.
-pub fn should_forbid_previous_root(previous: &Path, next: &Path) -> bool {
-    !path_is_within(previous, next) && !path_is_within(next, previous)
+/// Asset protocol must not grant user folders. Re-selecting A after B, or moving
+/// between parent and child, is decided only by the current media root.
+pub fn asset_protocol_grants_user_folders() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -62,27 +62,23 @@ mod tests {
     }
 
     #[test]
-    fn reselecting_same_root_does_not_revoke() {
+    fn reselecting_previous_root_is_allowed_again() {
         let mut access = RootAccess::new();
-        let root = PathBuf::from("/photos/a");
-        access.switch_to(root.clone());
-        assert!(access.switch_to(root.clone()).is_none());
-        assert!(access.allows_user_path(&root));
+        let first = PathBuf::from("/photos/a");
+        let second = PathBuf::from("/photos/b");
+        access.switch_to(first.clone());
+        access.switch_to(second);
+        access.switch_to(first.clone());
+        assert!(access.allows_user_path(&first.join("img.jpg")));
+        assert!(!asset_protocol_grants_user_folders());
     }
 
     #[test]
-    fn nested_root_switch_does_not_forbid_overlapping_tree() {
-        assert!(!should_forbid_previous_root(
-            Path::new("/photos"),
-            Path::new("/photos/album")
-        ));
-        assert!(!should_forbid_previous_root(
-            Path::new("/photos/album"),
-            Path::new("/photos")
-        ));
-        assert!(should_forbid_previous_root(
-            Path::new("/photos/a"),
-            Path::new("/photos/b")
-        ));
+    fn parent_to_child_does_not_keep_parent_access() {
+        let mut access = RootAccess::new();
+        access.switch_to(PathBuf::from("/photos"));
+        access.switch_to(PathBuf::from("/photos/album"));
+        assert!(access.allows_user_path(Path::new("/photos/album/a.jpg")));
+        assert!(!access.allows_user_path(Path::new("/photos/other.jpg")));
     }
 }

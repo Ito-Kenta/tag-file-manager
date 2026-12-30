@@ -1,8 +1,10 @@
-use crate::access::should_forbid_previous_root;
 use crate::error::{AppError, CommandError};
-use crate::folder::{list_child_folders, list_directory, FolderNodeDto, ListDirectoryResponse};
+use crate::folder::{
+    list_child_folders, list_directory, probe_cloud_paths, FolderNodeDto, ListDirectoryResponse,
+};
 use crate::state::AppState;
 use crate::thumbnail::ThumbnailResponse;
+use serde::Serialize;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State};
 
@@ -19,13 +21,11 @@ fn allow_asset_dir(app: &AppHandle, path: &PathBuf, recursive: bool) -> Result<(
         })
 }
 
-fn forbid_asset_dir(app: &AppHandle, path: &PathBuf, recursive: bool) -> Result<(), CommandError> {
-    app.asset_protocol_scope()
-        .forbid_directory(path, recursive)
-        .map_err(|e| CommandError {
-            code: "scope".into(),
-            message: e.to_string(),
-        })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProbeDto {
+    pub path: String,
+    pub dataless: bool,
 }
 
 #[tauri::command]
@@ -34,14 +34,8 @@ pub fn activate_root(
     state: State<AppState>,
     path: String,
 ) -> Result<String, CommandError> {
-    let (canonical, previous) = state.set_root(PathBuf::from(path)).map_err(map_err)?;
-
-    if let Some(previous) = previous {
-        if should_forbid_previous_root(&previous, &canonical) {
-            forbid_asset_dir(&app, &previous, true)?;
-        }
-    }
-    allow_asset_dir(&app, &canonical, true)?;
+    let (canonical, _) = state.set_root(PathBuf::from(path)).map_err(map_err)?;
+    debug_assert!(!crate::access::asset_protocol_grants_user_folders());
     allow_asset_dir(&app, &state.cache_dir, true)?;
     state.thumbnails.bump_generation();
     Ok(canonical.to_string_lossy().into_owned())
@@ -86,14 +80,33 @@ pub async fn list_folders(
 }
 
 #[tauri::command]
+pub async fn probe_cloud_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<CloudProbeDto>, CommandError> {
+    let root = state.require_root().map_err(map_err)?;
+    tauri::async_runtime::spawn_blocking(move || probe_cloud_paths(&root, &paths))
+        .await
+        .map_err(|e| CommandError {
+            code: "io".into(),
+            message: e.to_string(),
+        })?
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(path, dataless)| CloudProbeDto { path, dataless })
+                .collect()
+        })
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub fn cancel_thumbnails(state: State<AppState>) -> u64 {
     state.thumbnails.bump_generation()
 }
 
 #[tauri::command]
-pub fn cancel_thumbnail_paths(state: State<AppState>, paths: Vec<String>) {
-    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    state.thumbnails.cancel_paths(&paths);
+pub fn cancel_thumbnail_paths(state: State<AppState>, items: Vec<(String, u64)>) {
+    state.thumbnails.cancel_paths(&items);
 }
 
 #[tauri::command]
@@ -106,12 +119,13 @@ pub async fn request_thumbnail(
     state: State<'_, AppState>,
     path: String,
     generation: u64,
+    token: u64,
 ) -> Result<ThumbnailResponse, CommandError> {
     let root = state.require_root().map_err(map_err)?;
     let cache_dir = state.cache_dir.clone();
     let engine = state.thumbnails.clone();
     engine
-        .request(root, cache_dir, PathBuf::from(path), generation)
+        .request(root, cache_dir, PathBuf::from(path), generation, token)
         .await
         .map_err(map_err)
 }
