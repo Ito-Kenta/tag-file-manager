@@ -18,17 +18,30 @@ macOS 向けのローカルフォルダブラウザです。既存のフォル�
 
 - macOS 11 以降
 - Xcode Command Line Tools（`xcode-select --install`）
-- Rust（stable）
-- Node.js 20 以降
+- Rust **1.101.0**（`rust-toolchain.toml` で固定。`rustup` 利用時はリポジトリ内で自動選択されます）
+  - 依存クレート（`cargo-platform` 0.3.5 など）の都合で、最低でも **Rust 1.97** が必要です（`src-tauri/Cargo.toml` の `rust-version`）
+- Node.js **22.12 以降**（22.x または 24.x を推奨。Vitest の要件）
 
 Tauri 2 の前提は [公式ドキュメント](https://v2.tauri.app/start/prerequisites/) を参照してください。
+
+## セットアップ
+
+```bash
+# Rust（未導入なら）
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 固定ツールチェーンの確認（rust-toolchain.toml に従い 1.101.0 が入ります）
+rustup show
+rustc --version
+
+# Node.js 22.12 以降を用意したうえで依存関係を入れる
+node --version
+npm install
+```
 
 ## 起動手順（macOS）
 
 ```bash
-# 依存関係
-npm install
-
 # 開発起動（ネイティブウィンドウが開きます）
 npm run tauri dev
 
@@ -55,6 +68,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+Pull Request と `main` への push では、GitHub Actions が上記の lint / 型チェック / テストに加え、macOS 上での Objective-C / Quick Look 連携コードのコンパイルと clippy を実行します。
 
 ## 権限
 
