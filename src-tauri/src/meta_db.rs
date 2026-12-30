@@ -1,0 +1,522 @@
+use crate::error::AppError;
+use crate::fingerprint::FileFingerprint;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SCHEMA_VERSION: i32 = 1;
+
+const MIGRATION_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    last_path TEXT,
+    file_id INTEGER,
+    volume_id TEXT,
+    size INTEGER NOT NULL,
+    modified_ms INTEGER,
+    partial_hash TEXT,
+    full_hash TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_volume_file
+    ON files(volume_id, file_id)
+    WHERE volume_id IS NOT NULL AND file_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_files_partial_hash ON files(partial_hash);
+CREATE INDEX IF NOT EXISTS idx_files_last_path ON files(last_path);
+
+CREATE TABLE IF NOT EXISTS file_metadata (
+    file_row_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    notes TEXT,
+    rating INTEGER CHECK (rating IS NULL OR (rating >= 0 AND rating <= 5)),
+    source_url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS file_tags (
+    file_row_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (file_row_id, tag_id)
+);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRecord {
+    pub id: i64,
+    pub last_path: Option<String>,
+    pub file_id: Option<u64>,
+    pub volume_id: Option<String>,
+    pub size: u64,
+    pub modified_ms: Option<u64>,
+    pub partial_hash: Option<String>,
+    pub full_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredMetadata {
+    pub tags: Vec<String>,
+    pub notes: Option<String>,
+    pub rating: Option<u8>,
+    pub source_url: Option<String>,
+}
+
+pub struct MetaDb {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl MetaDb {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(AppError::from_io)?;
+        }
+        let conn = Connection::open(path).map_err(db_err)?;
+        configure(&conn)?;
+        migrate(&conn)?;
+        let db = Self {
+            conn,
+            path: path.to_path_buf(),
+        };
+        if db.schema_version()? != SCHEMA_VERSION {
+            return Err(AppError::Io("スキーマバージョンが一致しません".into()));
+        }
+        if !db.has_full_hash_column()? {
+            return Err(AppError::Io("full_hash 列がありません".into()));
+        }
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn schema_version(&self) -> Result<i32, AppError> {
+        current_version(&self.conn)
+    }
+
+    pub fn has_full_hash_column(&self) -> Result<bool, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(files)")
+            .map_err(db_err)?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_err)?;
+        for name in names {
+            if name.map_err(db_err)? == "full_hash" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn with_tx<T>(
+        &mut self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let value = f(&tx)?;
+        tx.commit().map_err(db_err)?;
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub fn find_by_path(&self, path: &str) -> Result<Option<FileRecord>, AppError> {
+        find_by_path(&self.conn, path)
+    }
+}
+
+pub fn find_by_id(conn: &Connection, id: i64) -> Result<Option<FileRecord>, AppError> {
+    conn.query_row(
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE id = ?1",
+        params![id],
+        row_to_record,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+pub fn find_by_path_tx(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
+    find_by_path(conn, path)
+}
+
+pub fn find_by_volume_file_tx(
+    conn: &Connection,
+    volume_id: &str,
+    file_id: u64,
+) -> Result<Option<FileRecord>, AppError> {
+    find_by_volume_file(conn, volume_id, file_id)
+}
+
+pub fn find_by_partial_hash_tx(
+    conn: &Connection,
+    partial_hash: &str,
+    size: u64,
+) -> Result<Vec<FileRecord>, AppError> {
+    find_by_partial_hash(conn, partial_hash, size)
+}
+
+pub fn load_metadata_tx(conn: &Connection, file_row_id: i64) -> Result<StoredMetadata, AppError> {
+    load_metadata(conn, file_row_id)
+}
+
+pub fn configure(conn: &Connection) -> Result<(), AppError> {
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(db_err)?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(db_err)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(db_err)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db_err)?;
+    Ok(())
+}
+
+pub fn migrate(conn: &Connection) -> Result<(), AppError> {
+    let mut current = current_version(conn)?;
+    if current < 1 {
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V1).map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
+            params![1, now_ms()],
+        )
+        .map_err(db_err)?;
+        tx.pragma_update(None, "user_version", 1).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        current = 1;
+    }
+    if current > SCHEMA_VERSION {
+        return Err(AppError::Io(format!(
+            "未対応のDBスキーマバージョンです: {current}"
+        )));
+    }
+    Ok(())
+}
+
+fn current_version(conn: &Connection) -> Result<i32, AppError> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_err)
+}
+
+pub fn upsert_fingerprint(
+    tx: &Transaction<'_>,
+    existing_id: Option<i64>,
+    fingerprint: &FileFingerprint,
+) -> Result<i64, AppError> {
+    let now = now_ms();
+    if let Some(id) = existing_id {
+        clear_last_path_except(tx, &fingerprint.path, Some(id))?;
+        tx.execute(
+            "UPDATE files SET last_path = ?1, file_id = ?2, volume_id = ?3, size = ?4,
+             modified_ms = ?5, partial_hash = COALESCE(?6, partial_hash), updated_at_ms = ?7
+             WHERE id = ?8",
+            params![
+                fingerprint.path,
+                fingerprint.file_id.map(|v| v as i64),
+                fingerprint.volume_id,
+                fingerprint.size as i64,
+                fingerprint.modified_ms.map(|v| v as i64),
+                fingerprint.partial_hash,
+                now,
+                id
+            ],
+        )
+        .map_err(db_err)?;
+        ensure_metadata_row(tx, id)?;
+        Ok(id)
+    } else {
+        tx.execute(
+            "INSERT INTO files(last_path, file_id, volume_id, size, modified_ms, partial_hash,
+             full_hash, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+            params![
+                fingerprint.path,
+                fingerprint.file_id.map(|v| v as i64),
+                fingerprint.volume_id,
+                fingerprint.size as i64,
+                fingerprint.modified_ms.map(|v| v as i64),
+                fingerprint.partial_hash,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        let id = tx.last_insert_rowid();
+        clear_last_path_except(tx, &fingerprint.path, Some(id))?;
+        ensure_metadata_row(tx, id)?;
+        Ok(id)
+    }
+}
+
+fn clear_last_path_except(
+    tx: &Transaction<'_>,
+    path: &str,
+    keep_id: Option<i64>,
+) -> Result<(), AppError> {
+    match keep_id {
+        Some(id) => tx
+            .execute(
+                "UPDATE files SET last_path = NULL WHERE last_path = ?1 AND id != ?2",
+                params![path, id],
+            )
+            .map_err(db_err)?,
+        None => tx
+            .execute(
+                "UPDATE files SET last_path = NULL WHERE last_path = ?1",
+                params![path],
+            )
+            .map_err(db_err)?,
+    };
+    Ok(())
+}
+
+pub fn set_full_hash(
+    tx: &Transaction<'_>,
+    file_row_id: i64,
+    full_hash: Option<&str>,
+) -> Result<(), AppError> {
+    tx.execute(
+        "UPDATE files SET full_hash = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![full_hash, now_ms(), file_row_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub fn save_metadata(
+    tx: &Transaction<'_>,
+    file_row_id: i64,
+    tags: &[String],
+    notes: Option<&str>,
+    rating: Option<u8>,
+    source_url: Option<&str>,
+) -> Result<(), AppError> {
+    validate_rating(rating)?;
+    ensure_metadata_row(tx, file_row_id)?;
+    tx.execute(
+        "UPDATE file_metadata SET notes = ?1, rating = ?2, source_url = ?3 WHERE file_row_id = ?4",
+        params![notes, rating.map(|v| v as i64), source_url, file_row_id],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM file_tags WHERE file_row_id = ?1",
+        params![file_row_id],
+    )
+    .map_err(db_err)?;
+    for tag in normalize_tags(tags) {
+        tx.execute("INSERT OR IGNORE INTO tags(name) VALUES (?1)", params![tag])
+            .map_err(db_err)?;
+        let tag_id: i64 = tx
+            .query_row("SELECT id FROM tags WHERE name = ?1", params![tag], |row| {
+                row.get(0)
+            })
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO file_tags(file_row_id, tag_id) VALUES (?1, ?2)",
+            params![file_row_id, tag_id],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+pub fn validate_rating(rating: Option<u8>) -> Result<(), AppError> {
+    match rating {
+        Some(value) if value > 5 => Err(AppError::Io("評価は0から5の範囲です".into())),
+        _ => Ok(()),
+    }
+}
+
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn ensure_metadata_row(tx: &Transaction<'_>, file_row_id: i64) -> Result<(), AppError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO file_metadata(file_row_id, notes, rating, source_url)
+         VALUES (?1, NULL, NULL, NULL)",
+        params![file_row_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn find_by_path(conn: &Connection, path: &str) -> Result<Option<FileRecord>, AppError> {
+    conn.query_row(
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE last_path = ?1",
+        params![path],
+        row_to_record,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn find_by_volume_file(
+    conn: &Connection,
+    volume_id: &str,
+    file_id: u64,
+) -> Result<Option<FileRecord>, AppError> {
+    conn.query_row(
+        "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+         FROM files WHERE volume_id = ?1 AND file_id = ?2",
+        params![volume_id, file_id as i64],
+        row_to_record,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn find_by_partial_hash(
+    conn: &Connection,
+    partial_hash: &str,
+    size: u64,
+) -> Result<Vec<FileRecord>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, last_path, file_id, volume_id, size, modified_ms, partial_hash, full_hash
+             FROM files WHERE partial_hash = ?1 AND size = ?2",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![partial_hash, size as i64], row_to_record)
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(db_err)?);
+    }
+    Ok(out)
+}
+
+fn load_metadata(conn: &Connection, file_row_id: i64) -> Result<StoredMetadata, AppError> {
+    let (notes, rating, source_url) = conn
+        .query_row(
+            "SELECT notes, rating, source_url FROM file_metadata WHERE file_row_id = ?1",
+            params![file_row_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?
+        .unwrap_or((None, None, None));
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT tags.name FROM file_tags
+             JOIN tags ON tags.id = file_tags.tag_id
+             WHERE file_tags.file_row_id = ?1
+             ORDER BY tags.name",
+        )
+        .map_err(db_err)?;
+    let tags = stmt
+        .query_map(params![file_row_id], |row| row.get::<_, String>(0))
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+
+    Ok(StoredMetadata {
+        tags,
+        notes,
+        rating: rating.map(|v| v as u8),
+        source_url,
+    })
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
+    Ok(FileRecord {
+        id: row.get(0)?,
+        last_path: row.get(1)?,
+        file_id: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+        volume_id: row.get(3)?,
+        size: row.get::<_, i64>(4)? as u64,
+        modified_ms: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        partial_hash: row.get(6)?,
+        full_hash: row.get(7)?,
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn db_err(err: rusqlite::Error) -> AppError {
+    AppError::Io(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn creates_db_and_applies_migrations() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested").join("metadata.sqlite");
+        let db = MetaDb::open(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(db.has_full_hash_column().unwrap());
+
+        let reopened = MetaDb::open(&path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn failed_transaction_does_not_persist_partial_writes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        let err = db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(last_path, size, created_at_ms, updated_at_ms)
+                 VALUES ('/tmp/a', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            Err::<(), _>(AppError::Io("boom".into()))
+        });
+        assert!(err.is_err());
+        let found = db.find_by_path("/tmp/a").unwrap();
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn rating_outside_range_is_rejected() {
+        assert!(validate_rating(Some(0)).is_ok());
+        assert!(validate_rating(Some(5)).is_ok());
+        assert!(validate_rating(Some(6)).is_err());
+        assert!(validate_rating(None).is_ok());
+    }
+}
