@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_then_delete_without_full_hash_stays_unconfirmed() {
+    fn copy_then_delete_creates_new_row_and_keeps_old_metadata_missing() {
         let (dir, store) = store();
         let original = dir.path().join("orig.bin");
         fs::write(&original, b"payload-for-hash-rebind").unwrap();
@@ -958,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_save_with_same_content_keeps_metadata() {
+    fn replace_save_creates_new_row_and_returns_old_candidate() {
         let (dir, store) = store();
         let file = dir.path().join("doc.bin");
         fs::write(&file, b"same-content").unwrap();
@@ -971,6 +971,9 @@ mod tests {
                 None,
             )
             .unwrap();
+        store
+            .set_full_hash_for_path(&file, Some("stored-full-hash".into()))
+            .unwrap();
         let before = compute_fingerprint(&file).unwrap();
 
         let replacement = dir.path().join("doc.bin.tmp");
@@ -979,9 +982,13 @@ mod tests {
         let after = compute_fingerprint(&file).unwrap();
         assert_ne!(before.file_id, after.file_id);
 
+        let before_rows = store.file_row_count().unwrap();
         let loaded = store.get_metadata(&file).unwrap();
         assert!(loaded.tags.is_empty());
-        assert!(!loaded.candidates.is_empty());
+        assert_eq!(loaded.candidates.len(), 1);
+        let old_id = loaded.candidates[0].id;
+        assert_eq!(store.file_row_count().unwrap(), before_rows);
+
         let saved = store
             .set_metadata(
                 &file,
@@ -993,10 +1000,19 @@ mod tests {
             .unwrap();
         assert_eq!(saved.tags, vec!["new".to_string()]);
         assert_eq!(store.file_row_count().unwrap(), 2);
+
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        let missing = db.find_by_id_for_test(old_id).unwrap().unwrap();
+        assert!(missing.last_path.is_none());
+        assert_eq!(missing.full_hash.as_deref(), Some("stored-full-hash"));
+        let stored = db.load_metadata_for_test(old_id).unwrap();
+        assert_eq!(stored.tags, vec!["keep".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("note"));
+        assert_eq!(stored.rating, Some(3));
     }
 
     #[test]
-    fn replace_save_with_different_content_marks_old_row_missing() {
+    fn replace_save_with_different_content_creates_new_row() {
         let (dir, store) = store();
         let file = dir.path().join("doc.bin");
         fs::write(&file, b"old-content").unwrap();
@@ -1011,7 +1027,8 @@ mod tests {
 
         let loaded = store.get_metadata(&file).unwrap();
         assert!(loaded.tags.is_empty());
-        assert!(!loaded.candidates.is_empty());
+        assert_eq!(loaded.candidates.len(), 1);
+        let old_id = loaded.candidates[0].id;
         store
             .set_metadata(&file, vec!["new".into()], None, Some(2), None)
             .unwrap();
@@ -1020,6 +1037,12 @@ mod tests {
             store.get_metadata(&file).unwrap().tags,
             vec!["new".to_string()]
         );
+
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        let missing = db.find_by_id_for_test(old_id).unwrap().unwrap();
+        assert!(missing.last_path.is_none());
+        let stored = db.load_metadata_for_test(old_id).unwrap();
+        assert_eq!(stored.tags, vec!["old".to_string()]);
     }
 
     #[test]
