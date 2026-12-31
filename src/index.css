@@ -335,6 +335,61 @@ textarea {
   font-weight: 650;
 }
 
+.search-filter {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 180px;
+  flex: 1 1 220px;
+}
+
+.search-filter-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.search-filter-input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-control);
+  background: var(--bg-field);
+  color: var(--fg);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  font: inherit;
+}
+
+.search-filter-input:hover {
+  border-color: var(--accent);
+}
+
+.search-filter-input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.search-filter-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.search-filter-status {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--font-size-sm);
+}
+
+.search-filter-suggestions {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  right: 0;
+  z-index: 4;
+}
+
 .toolbar-slider {
   display: flex;
   align-items: center;
@@ -590,6 +645,15 @@ textarea {
   height: 16px;
   overflow: hidden;
   color: var(--fg-muted);
+}
+
+.inspector-bulk-count {
+  margin: var(--space-3) 0;
+  font-weight: 650;
+}
+
+.tag-chip.partial {
+  opacity: 0.72;
 }
 
 .inspector-empty {
@@ -958,6 +1022,9 @@ html[data-tauri] .inspector {
 .toolbar input,
 .toolbar label,
 .toolbar nav,
+.search-filter,
+.search-filter input,
+.search-filter button,
 .sidebar button,
 .inspector button,
 .inspector input,

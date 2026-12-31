@@ -93,6 +93,13 @@ describe("Inspector metadata editor", () => {
           sourceUrl: args?.sourceUrl ?? null,
         });
       }
+      if (command === "get_tags_for_paths") {
+        const paths = (args?.paths as string[]) ?? [];
+        return paths.map((path) => ({ path, tags: path.endsWith("b.jpg") ? ["仕事"] : ["旅行"] }));
+      }
+      if (command === "bulk_add_tags" || command === "bulk_remove_tags") {
+        return args?.paths ?? [];
+      }
       if (command === "open_source_url") {
         return undefined;
       }
@@ -633,6 +640,57 @@ describe("Inspector metadata editor", () => {
     expect(invoke).toHaveBeenCalledWith(
       "set_file_metadata",
       expect.objectContaining({ sourceUrl: "https://example.com/once" }),
+    );
+  });
+
+  it("shows bulk tagging when two or more items are selected", async () => {
+    const user = userEvent.setup();
+    const second = fileEntry("/Photos/b.jpg");
+    second.name = "b.jpg";
+    render(
+      <Inspector
+        entry={null}
+        selectedEntries={[fileEntry(), second]}
+        resolution={null}
+      />,
+    );
+    expect(await screen.findByText("2 件選択中")).toBeTruthy();
+    expect(screen.queryByLabelText("ノート")).toBeNull();
+    expect(screen.queryByLabelText("評価")).toBeNull();
+    const input = await screen.findByLabelText("タグ");
+    await user.type(input, "海");
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("bulk_add_tags", {
+        paths: ["/Photos/a.jpg", "/Photos/b.jpg"],
+        tags: ["海"],
+      });
+    });
+    await user.click(screen.getByRole("button", { name: "旅行を削除" }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("bulk_remove_tags", {
+        paths: ["/Photos/a.jpg", "/Photos/b.jpg"],
+        tags: ["旅行"],
+      });
+    });
+  });
+
+  it("ignores IME composition Enter in the bulk tag field", async () => {
+    const user = userEvent.setup();
+    const second = fileEntry("/Photos/b.jpg");
+    render(
+      <Inspector
+        entry={null}
+        selectedEntries={[fileEntry(), second]}
+        resolution={null}
+      />,
+    );
+    const input = await screen.findByLabelText("タグ");
+    await user.type(input, "海");
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "bulk_add_tags",
+      expect.objectContaining({ tags: ["海"] }),
     );
   });
 

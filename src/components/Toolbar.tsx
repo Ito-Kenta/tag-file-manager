@@ -1,17 +1,24 @@
 import { breadcrumbs } from "../lib/paths";
 import { THUMB_SIZE_MAX, THUMB_SIZE_MIN } from "../lib/layout";
+import type { FolderFilter } from "../lib/filter";
 import type { SortKey, SortState } from "../lib/sort";
 import { Button } from "./Button";
+import { SearchFilter } from "./SearchFilter";
 
 type Props = {
   root: string;
   currentPath: string;
   thumbSize: number;
   sort: SortState;
+  filter: FolderFilter;
+  allTags: string[];
+  matchCount: number;
+  totalCount: number;
   onOpenFolder: () => void;
   onNavigate: (path: string) => void;
   onThumbSize: (size: number) => void;
   onSort: (key: SortKey) => void;
+  onFilter: (next: FolderFilter) => void;
 };
 
 const SORT_OPTIONS: Array<{ key: SortKey; label: string }> = [
@@ -25,10 +32,15 @@ export function Toolbar({
   currentPath,
   thumbSize,
   sort,
+  filter,
+  allTags,
+  matchCount,
+  totalCount,
   onOpenFolder,
   onNavigate,
   onThumbSize,
   onSort,
+  onFilter,
 }: Props) {
   const crumbs = breadcrumbs(root, currentPath);
 
@@ -50,6 +62,13 @@ export function Toolbar({
           </span>
         ))}
       </nav>
+      <SearchFilter
+        filter={filter}
+        allTags={allTags}
+        matchCount={matchCount}
+        totalCount={totalCount}
+        onChange={onFilter}
+      />
       <label className="toolbar-slider">
         <span>サイズ</span>
         <input

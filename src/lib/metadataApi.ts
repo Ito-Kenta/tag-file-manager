@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { DEMO_METADATA } from "../demo/metadata";
 import { isTauriRuntime } from "./paths";
 import { isCommandError } from "./types";
 
@@ -34,6 +35,8 @@ type RawFileMetadata = {
 
 const demoMetadata = new Map<string, FileMetadata>();
 const demoTags = new Set<string>(["サンプル", "仕事", "旅行"]);
+const demoMetadataListeners = new Set<(paths: string[]) => void>();
+let metadataWriteChain = Promise.resolve();
 
 function emptyMetadata(path: string): FileMetadata {
   return {
@@ -51,16 +54,54 @@ function seedDemoMetadata() {
   if (demoMetadata.size > 0) {
     return;
   }
-  const seeded: FileMetadata = {
-    path: "/Demo/square.png",
-    tags: ["サンプル", "旅行"],
-    notes: "デモ用のメモです。",
-    rating: 4,
-    sourceUrl: "https://example.com/square",
-    binding: "bound",
-    candidates: [],
+  for (const item of DEMO_METADATA) {
+    demoMetadata.set(item.path, item);
+    for (const tag of item.tags) {
+      demoTags.add(tag);
+    }
+  }
+}
+
+function notifyDemoMetadataChanged(paths: string[]) {
+  for (const listener of demoMetadataListeners) {
+    listener(paths);
+  }
+}
+
+export function subscribeDemoMetadataChanged(
+  listener: (paths: string[]) => void,
+): () => void {
+  demoMetadataListeners.add(listener);
+  return () => {
+    demoMetadataListeners.delete(listener);
   };
-  demoMetadata.set(seeded.path, seeded);
+}
+
+export function enqueueMetadataWrite<T>(work: () => Promise<T>): Promise<T> {
+  const run = metadataWriteChain.catch(() => undefined).then(work);
+  metadataWriteChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export function mergeConcurrentTags(
+  draft: string[],
+  saved: string[],
+  latest: string[],
+): string[] {
+  if (sameTags(draft, saved)) {
+    return [...latest];
+  }
+  const removed = new Set(saved.filter((tag) => !draft.includes(tag)));
+  const next = latest.filter((tag) => !removed.has(tag));
+  for (const tag of draft) {
+    if (!saved.includes(tag) && !next.includes(tag)) {
+      next.push(tag);
+    }
+  }
+  return next;
 }
 
 export function isHttpUrl(value: string): boolean {
@@ -202,7 +243,7 @@ export async function getFileMetadata(path: string): Promise<FileMetadata> {
   return asMetadata(raw, path);
 }
 
-export async function setFileMetadata(
+async function writeFileMetadata(
   path: string,
   draft: MetadataDraft,
 ): Promise<FileMetadata> {
@@ -223,6 +264,7 @@ export async function setFileMetadata(
     for (const tag of saved.tags) {
       demoTags.add(tag);
     }
+    notifyDemoMetadataChanged([path]);
     return saved;
   }
   const raw = await invoke<RawFileMetadata>("set_file_metadata", {
@@ -233,6 +275,83 @@ export async function setFileMetadata(
     sourceUrl,
   });
   return asMetadata(raw, path);
+}
+
+export async function setFileMetadata(
+  path: string,
+  draft: MetadataDraft,
+): Promise<FileMetadata> {
+  return enqueueMetadataWrite(() => writeFileMetadata(path, draft));
+}
+
+export async function saveFileMetadataMergingTags(
+  path: string,
+  draft: MetadataDraft,
+  savedTags: string[],
+): Promise<FileMetadata> {
+  return enqueueMetadataWrite(async () => {
+    const latest = await getFileMetadata(path);
+    return writeFileMetadata(path, {
+      ...draft,
+      tags: mergeConcurrentTags(draft.tags, savedTags, latest.tags),
+    });
+  });
+}
+
+export type PathTags = {
+  path: string;
+  tags: string[];
+};
+
+export async function getTagsForPaths(paths: string[]): Promise<PathTags[]> {
+  if (paths.length === 0) {
+    return [];
+  }
+  if (!isTauriRuntime()) {
+    seedDemoMetadata();
+    return paths.map((path) => ({
+      path,
+      tags: [...(demoMetadata.get(path)?.tags ?? [])],
+    }));
+  }
+  return invoke<PathTags[]>("get_tags_for_paths", { paths });
+}
+
+function applyDemoTagDelta(paths: string[], add: string[], remove: string[]): string[] {
+  seedDemoMetadata();
+  const affected: string[] = [];
+  for (const path of paths) {
+    const current = demoMetadata.get(path) ?? emptyMetadata(path);
+    const tags = current.tags.filter((tag) => !remove.includes(tag));
+    for (const tag of add) {
+      if (tag && !tags.includes(tag)) {
+        tags.push(tag);
+      }
+      demoTags.add(tag);
+    }
+    demoMetadata.set(path, { ...current, path, tags, binding: "bound" });
+    affected.push(path);
+  }
+  notifyDemoMetadataChanged(affected);
+  return affected;
+}
+
+export async function bulkAddTags(paths: string[], tags: string[]): Promise<string[]> {
+  return enqueueMetadataWrite(async () => {
+    if (!isTauriRuntime()) {
+      return applyDemoTagDelta(paths, tags, []);
+    }
+    return invoke<string[]>("bulk_add_tags", { paths, tags });
+  });
+}
+
+export async function bulkRemoveTags(paths: string[], tags: string[]): Promise<string[]> {
+  return enqueueMetadataWrite(async () => {
+    if (!isTauriRuntime()) {
+      return applyDemoTagDelta(paths, [], tags);
+    }
+    return invoke<string[]>("bulk_remove_tags", { paths, tags });
+  });
 }
 
 export async function listAllTags(): Promise<string[]> {
@@ -261,4 +380,6 @@ export function resetDemoMetadataForTests() {
   demoTags.add("サンプル");
   demoTags.add("仕事");
   demoTags.add("旅行");
+  demoMetadataListeners.clear();
+  metadataWriteChain = Promise.resolve();
 }

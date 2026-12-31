@@ -6,10 +6,11 @@ use crate::fingerprint::{
 
 const MAX_CANDIDATES: usize = 10;
 use crate::meta_db::{
-    find_bound_under_tx, find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
-    find_missing_by_partial_hash_tx, list_all_tags, mark_missing, normalize_source_url,
-    purge_empty_missing_tx, save_metadata, set_full_hash, upsert_fingerprint, validate_rating,
-    FileRecord, MetaDb, StoredMetadata,
+    add_tags_tx, find_bound_under_tx, find_by_partial_hash_tx, find_by_path_tx,
+    find_by_volume_file_tx, find_missing_by_partial_hash_tx, list_all_tags, mark_missing,
+    normalize_source_url, normalize_tags, purge_empty_missing_tx, remove_tags_tx, save_metadata,
+    set_full_hash, tags_for_last_paths, upsert_fingerprint, validate_rating, FileRecord, MetaDb,
+    StoredMetadata,
 };
 use serde::Serialize;
 use std::fs;
@@ -27,6 +28,13 @@ pub struct MetadataCandidateDto {
     pub volume_id: Option<String>,
     pub partial_hash: Option<String>,
     pub full_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathTagsDto {
+    pub path: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -163,6 +171,112 @@ impl MetadataStore {
     pub fn list_all_tags(&self) -> Result<Vec<String>, AppError> {
         let db = self.db.lock().expect("metadata db lock");
         db.with_read(list_all_tags)
+    }
+
+    /// Batch tag lookup for the currently listed paths. Does not fingerprint
+    /// files, so listing and scrolling a large folder stay cheap. Each result
+    /// keeps the requested path so the UI can key by the listing path even
+    /// when `/var` and `/private/var` refer to the same file.
+    pub fn get_tags_for_paths(&self, paths: &[PathBuf]) -> Result<Vec<PathTagsDto>, AppError> {
+        let mut resolved: Vec<(String, String)> = Vec::with_capacity(paths.len());
+        let mut lookup_keys: Vec<String> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let requested = path.to_string_lossy().into_owned();
+            let canonical = normalize_watch_path(path);
+            let key = canonical.to_string_lossy().into_owned();
+            lookup_keys.push(key.clone());
+            if requested != key {
+                lookup_keys.push(requested.clone());
+            }
+            resolved.push((requested, key));
+        }
+        lookup_keys.sort();
+        lookup_keys.dedup();
+
+        let stored = {
+            let db = self.db.lock().expect("metadata db lock");
+            db.with_read(|conn| tags_for_last_paths(conn, &lookup_keys))?
+        };
+
+        Ok(resolved
+            .into_iter()
+            .map(|(requested, canonical)| {
+                let tags = stored
+                    .get(&canonical)
+                    .or_else(|| stored.get(&requested))
+                    .cloned()
+                    .unwrap_or_default();
+                PathTagsDto {
+                    path: requested,
+                    tags,
+                }
+            })
+            .collect())
+    }
+
+    pub fn bulk_add_tags(
+        &self,
+        paths: &[PathBuf],
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, AppError> {
+        self.bulk_update_tags(paths, &tags, &[])
+    }
+
+    pub fn bulk_remove_tags(
+        &self,
+        paths: &[PathBuf],
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, AppError> {
+        self.bulk_update_tags(paths, &[], &tags)
+    }
+
+    fn bulk_update_tags(
+        &self,
+        paths: &[PathBuf],
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Vec<String>, AppError> {
+        let add = normalize_tags(add);
+        let remove = normalize_tags(remove);
+        if paths.is_empty() || (add.is_empty() && remove.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let mut prepared_files = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for path in paths {
+            let link_meta = fs::symlink_metadata(path).map_err(AppError::from_io)?;
+            if link_meta.is_dir() {
+                continue;
+            }
+            let fingerprint = compute_fingerprint(path)?;
+            if !seen.insert(fingerprint.path.clone()) {
+                continue;
+            }
+            let prepared = self.prepare_outside_tx(&fingerprint)?;
+            prepared_files.push((fingerprint, prepared));
+        }
+        if prepared_files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut db = self.db.lock().expect("metadata db lock");
+        db.with_tx(|tx| {
+            let mut affected = Vec::with_capacity(prepared_files.len());
+            for (fingerprint, prepared) in &prepared_files {
+                apply_write_in_tx(tx, fingerprint, prepared, None, false)?;
+                let record = find_by_path_tx(tx, &fingerprint.path)?
+                    .ok_or_else(|| AppError::Io("メタ情報レコードが見つかりません".into()))?;
+                if !add.is_empty() {
+                    add_tags_tx(tx, record.id, &add)?;
+                }
+                if !remove.is_empty() {
+                    remove_tags_tx(tx, record.id, &remove)?;
+                }
+                affected.push(fingerprint.path.clone());
+            }
+            Ok(affected)
+        })
     }
 
     pub fn set_full_hash_for_path(
@@ -1546,6 +1660,121 @@ mod tests {
         let loaded = store.get_metadata(&file).unwrap();
         assert_eq!(loaded.tags, vec!["ok".to_string()]);
         assert_eq!(loaded.rating, Some(3));
+    }
+
+    #[test]
+    fn get_tags_for_paths_reads_a_batch_without_writing() {
+        let (dir, store) = store();
+        let first = dir.path().join("a.bin");
+        let second = dir.path().join("b.bin");
+        let third = dir.path().join("c.bin");
+        fs::write(&first, b"aaa").unwrap();
+        fs::write(&second, b"bbb").unwrap();
+        fs::write(&third, b"ccc").unwrap();
+        store
+            .set_metadata(&first, vec!["旅行".into(), "海".into()], None, None, None)
+            .unwrap();
+        store
+            .set_metadata(&second, vec!["仕事".into()], None, None, None)
+            .unwrap();
+        let before = store.file_row_count().unwrap();
+        let rows = store
+            .get_tags_for_paths(&[first.clone(), second.clone(), third.clone()])
+            .unwrap();
+        assert_eq!(store.file_row_count().unwrap(), before);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].path, first.to_string_lossy());
+        assert_eq!(rows[0].tags, vec!["旅行".to_string(), "海".to_string()]);
+        assert_eq!(rows[1].tags, vec!["仕事".to_string()]);
+        assert!(rows[2].tags.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_tags_for_paths_treats_symlink_and_canonical_as_the_same_file() {
+        let (dir, store) = store();
+        let file = dir.path().join("photo.bin");
+        fs::write(&file, b"img").unwrap();
+        store
+            .set_metadata(&file, vec!["旅行".into()], None, None, None)
+            .unwrap();
+        let alias = dir.path().join("alias.bin");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let rows = store
+            .get_tags_for_paths(&[alias.clone(), file.clone()])
+            .unwrap();
+        assert_eq!(rows[0].path, alias.to_string_lossy());
+        assert_eq!(rows[0].tags, vec!["旅行".to_string()]);
+        assert_eq!(rows[1].tags, vec!["旅行".to_string()]);
+    }
+
+    #[test]
+    fn bulk_add_and_remove_tags_keep_notes_and_use_one_write() {
+        let (dir, store) = store();
+        let first = dir.path().join("one.bin");
+        let second = dir.path().join("two.bin");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        store
+            .set_metadata(
+                &first,
+                vec!["旅行".into()],
+                Some("残すメモ".into()),
+                Some(5),
+                Some("https://example.com/one".into()),
+            )
+            .unwrap();
+
+        let affected = store
+            .bulk_add_tags(&[first.clone(), second.clone()], vec!["仕事".into()])
+            .unwrap();
+        assert_eq!(affected.len(), 2);
+        let first_meta = store.get_metadata(&first).unwrap();
+        assert_eq!(
+            first_meta.tags,
+            vec!["仕事".to_string(), "旅行".to_string()]
+        );
+        assert_eq!(first_meta.notes.as_deref(), Some("残すメモ"));
+        assert_eq!(first_meta.rating, Some(5));
+        assert_eq!(
+            first_meta.source_url.as_deref(),
+            Some("https://example.com/one")
+        );
+        assert_eq!(
+            store.get_metadata(&second).unwrap().tags,
+            vec!["仕事".to_string()]
+        );
+
+        store
+            .bulk_remove_tags(&[first.clone(), second.clone()], vec!["仕事".into()])
+            .unwrap();
+        assert_eq!(
+            store.get_metadata(&first).unwrap().tags,
+            vec!["旅行".to_string()]
+        );
+        assert!(store.get_metadata(&second).unwrap().tags.is_empty());
+        assert_eq!(
+            store.get_metadata(&first).unwrap().notes.as_deref(),
+            Some("残すメモ")
+        );
+    }
+
+    #[test]
+    fn bulk_add_tags_rolls_back_when_a_later_path_is_missing() {
+        let (dir, store) = store();
+        let first = dir.path().join("keep.bin");
+        fs::write(&first, b"keep").unwrap();
+        store
+            .set_metadata(&first, vec!["旅行".into()], None, Some(2), None)
+            .unwrap();
+        let missing = dir.path().join("missing.bin");
+        let err = store
+            .bulk_add_tags(&[first.clone(), missing], vec!["仕事".into()])
+            .unwrap_err();
+        assert!(matches!(err, AppError::NotFound));
+        let loaded = store.get_metadata(&first).unwrap();
+        assert_eq!(loaded.tags, vec!["旅行".to_string()]);
+        assert_eq!(loaded.rating, Some(2));
     }
 
     #[test]

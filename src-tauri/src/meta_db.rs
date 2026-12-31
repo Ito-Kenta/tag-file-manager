@@ -636,6 +636,96 @@ pub fn is_http_url(value: &str) -> bool {
     !host.is_empty() && !host.contains(char::is_whitespace) && !value.contains(char::is_whitespace)
 }
 
+const TAGS_FOR_PATHS_CHUNK: usize = 400;
+
+/// Load tags for many `last_path` values without fingerprinting each file.
+/// Chunks the `IN` list so a 10,000-item folder stays within SQLite limits.
+pub fn tags_for_last_paths(
+    conn: &Connection,
+    paths: &[String],
+) -> Result<std::collections::HashMap<String, Vec<String>>, AppError> {
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    for chunk in paths.chunks(TAGS_FOR_PATHS_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT files.last_path, tags.name
+             FROM files
+             INNER JOIN file_tags ON file_tags.file_row_id = files.id
+             INNER JOIN tags ON tags.id = file_tags.tag_id
+             WHERE files.last_path IN ({placeholders})
+             ORDER BY files.last_path, tags.name"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = chunk
+            .iter()
+            .map(|path| path as &dyn rusqlite::types::ToSql)
+            .collect();
+        let rows = stmt
+            .query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (path, tag) = row.map_err(db_err)?;
+            out.entry(path).or_default().push(tag);
+        }
+    }
+    Ok(out)
+}
+
+pub fn add_tags_tx(
+    tx: &Transaction<'_>,
+    file_row_id: i64,
+    tags: &[String],
+) -> Result<(), AppError> {
+    ensure_metadata_row(tx, file_row_id)?;
+    for tag in normalize_tags(tags) {
+        tx.execute("INSERT OR IGNORE INTO tags(name) VALUES (?1)", params![tag])
+            .map_err(db_err)?;
+        let tag_id: i64 = tx
+            .query_row("SELECT id FROM tags WHERE name = ?1", params![tag], |row| {
+                row.get(0)
+            })
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO file_tags(file_row_id, tag_id) VALUES (?1, ?2)",
+            params![file_row_id, tag_id],
+        )
+        .map_err(db_err)?;
+    }
+    tx.execute(
+        "UPDATE files SET updated_at_ms = ?1 WHERE id = ?2",
+        params![now_ms(), file_row_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub fn remove_tags_tx(
+    tx: &Transaction<'_>,
+    file_row_id: i64,
+    tags: &[String],
+) -> Result<(), AppError> {
+    for tag in normalize_tags(tags) {
+        tx.execute(
+            "DELETE FROM file_tags
+             WHERE file_row_id = ?1
+               AND tag_id IN (SELECT id FROM tags WHERE name = ?2)",
+            params![file_row_id, tag],
+        )
+        .map_err(db_err)?;
+    }
+    tx.execute(
+        "UPDATE files SET updated_at_ms = ?1 WHERE id = ?2",
+        params![now_ms(), file_row_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 pub fn list_all_tags(conn: &Connection) -> Result<Vec<String>, AppError> {
     let mut stmt = conn
         .prepare(
@@ -1020,6 +1110,81 @@ mod tests {
         .unwrap();
         let tags = db.with_read(list_all_tags).unwrap();
         assert_eq!(tags, vec!["旅行".to_string()]);
+    }
+
+    #[test]
+    fn tags_for_last_paths_returns_tags_in_one_lookup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(id, last_path, size, created_at_ms, updated_at_ms)
+                 VALUES (1, '/tmp/a.bin', 1, 1, 1), (2, '/tmp/b.bin', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            save_metadata(tx, 1, &["旅行".into(), "海".into()], None, None, None)?;
+            save_metadata(tx, 2, &["仕事".into()], None, None, None)?;
+            Ok(())
+        })
+        .unwrap();
+        let tags = db
+            .with_read(|conn| {
+                tags_for_last_paths(
+                    conn,
+                    &[
+                        "/tmp/a.bin".into(),
+                        "/tmp/b.bin".into(),
+                        "/tmp/missing.bin".into(),
+                    ],
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            tags.get("/tmp/a.bin").cloned().unwrap_or_default(),
+            vec!["旅行".to_string(), "海".to_string()]
+        );
+        assert_eq!(
+            tags.get("/tmp/b.bin").cloned().unwrap_or_default(),
+            vec!["仕事".to_string()]
+        );
+        assert!(!tags.contains_key("/tmp/missing.bin"));
+    }
+
+    #[test]
+    fn add_and_remove_tags_leave_notes_rating_and_url() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let mut db = MetaDb::open(&path).unwrap();
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO files(id, last_path, size, created_at_ms, updated_at_ms)
+                 VALUES (1, '/tmp/a.bin', 1, 1, 1)",
+                [],
+            )
+            .map_err(db_err)?;
+            save_metadata(
+                tx,
+                1,
+                &["旅行".into()],
+                Some("keep-note"),
+                Some(4),
+                Some("https://example.com/keep"),
+            )?;
+            add_tags_tx(tx, 1, &["仕事".into(), "旅行".into()])?;
+            remove_tags_tx(tx, 1, &["旅行".into()])?;
+            Ok(())
+        })
+        .unwrap();
+        let stored = db.load_metadata_for_test(1).unwrap();
+        assert_eq!(stored.tags, vec!["仕事".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("keep-note"));
+        assert_eq!(stored.rating, Some(4));
+        assert_eq!(
+            stored.source_url.as_deref(),
+            Some("https://example.com/keep")
+        );
     }
 
     #[test]

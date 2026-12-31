@@ -17,11 +17,20 @@ import {
   DEMO_THUMBS,
   demoPreviewSrc,
 } from "./demo/library";
+import { useFolderTags } from "./hooks/useFolderTags";
 import { diffVisibleThumbnails, isCurrentLoad, sidebarInstanceKey } from "./lib/browser";
+import { emptyFilter, filterEntries, isFilterActive, type FolderFilter } from "./lib/filter";
+import { keepThumbnailsForEntries } from "./lib/fsWatch";
 import {
-  keepSelectionAfterReload,
-  keepThumbnailsForEntries,
-} from "./lib/fsWatch";
+  applyItemClick,
+  emptySelection,
+  isTypingTarget,
+  keepSelectionAfterReload as keepMultiSelectionAfterReload,
+  primarySelectedPath,
+  selectAllVisible,
+  selectionSet,
+  type SelectionState,
+} from "./lib/selection";
 import { canOpenPreview, listingMessage } from "./lib/fileKind";
 import { clampThumbSize, THUMB_SIZE_DEFAULT } from "./lib/layout";
 import { mediaSrc } from "./lib/mediaSrc";
@@ -67,7 +76,9 @@ export default function App() {
   const [entries, setEntries] = useState<DirEntry[]>(demo ? DEMO_ENTRIES : []);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selection, setSelection] = useState<SelectionState>(emptySelection);
+  const [filter, setFilter] = useState<FolderFilter>(emptyFilter);
+  const selectedPath = primarySelectedPath(selection);
   const [preview, setPreview] = useState<DirEntry | null>(null);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>(
     demo ? DEMO_THUMBS : {},
@@ -91,14 +102,27 @@ export default function App() {
   const pathTokensRef = useRef(new Map<string, number>());
   const currentPathRef = useRef(currentPath);
   const selectedPathRef = useRef(selectedPath);
+  const visibleEntriesRef = useRef<DirEntry[]>([]);
+  const previewRef = useRef<DirEntry | null>(null);
   const scrollTopRef = useRef(0);
   const [restoreScrollTop, setRestoreScrollTop] = useState<number | null>(null);
   const [ignoreSettingsOpen, setIgnoreSettingsOpen] = useState(false);
   const [ignoreEpoch, setIgnoreEpoch] = useState(0);
 
   const sortedEntries = useMemo(() => sortEntries(entries, sort), [entries, sort]);
-  const selectedEntry =
-    sortedEntries.find((entry) => entry.path === selectedPath) ?? null;
+  const { tagsByPath, allTags } = useFolderTags(sortedEntries, Boolean(currentPath));
+  const visibleEntries = useMemo(
+    () => filterEntries(sortedEntries, filter, tagsByPath),
+    [sortedEntries, filter, tagsByPath],
+  );
+  const selectedEntries = useMemo(
+    () =>
+      selection.paths
+        .map((path) => sortedEntries.find((entry) => entry.path === path))
+        .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
+    [selection.paths, sortedEntries],
+  );
+  const selectedEntry = selectedEntries.length === 1 ? (selectedEntries[0] ?? null) : null;
   const inspectorResolution = !selectedEntry
     ? null
     : demo
@@ -109,7 +133,8 @@ export default function App() {
     if (!isTauriRuntime()) {
       setCurrentPath(path);
       setEntries(path === DEMO_ROOT ? DEMO_ENTRIES : []);
-      setSelectedPath(null);
+      setSelection(emptySelection());
+      setFilter(emptyFilter());
       setPreview(null);
       setThumbnails(path === DEMO_ROOT ? DEMO_THUMBS : {});
       return;
@@ -121,7 +146,8 @@ export default function App() {
     setRestoreScrollTop(null);
     setLoading(true);
     setErrorCode(null);
-    setSelectedPath(null);
+    setSelection(emptySelection());
+    setFilter(emptyFilter());
     setPreview(null);
     requestedRef.current = new Set();
     pathTokensRef.current = new Map();
@@ -204,7 +230,16 @@ export default function App() {
       const scrollTop = scrollTopRef.current;
       setCurrentPath(listing.path);
       setEntries(listing.entries);
-      setSelectedPath(keepSelectionAfterReload(nextSelectedPath, entryPaths));
+      setSelection((current) => {
+        const kept = keepMultiSelectionAfterReload(current, entryPaths);
+        if (kept.paths.length > 0) {
+          return kept;
+        }
+        if (nextSelectedPath && entryPaths.includes(nextSelectedPath)) {
+          return { paths: [nextSelectedPath], anchor: nextSelectedPath };
+        }
+        return kept;
+      });
       setThumbnails((current) => keepThumbnailsForEntries(current, entryPaths));
       const listed = new Set(entryPaths);
       requestedRef.current = new Set(
@@ -333,7 +368,9 @@ export default function App() {
   useEffect(() => {
     currentPathRef.current = currentPath;
     selectedPathRef.current = selectedPath;
-  }, [currentPath, selectedPath]);
+    visibleEntriesRef.current = visibleEntries;
+    previewRef.current = preview;
+  }, [currentPath, selectedPath, visibleEntries, preview]);
 
   useEffect(() => {
     applyThemeFromQuery();
@@ -352,7 +389,24 @@ export default function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setPreview(null);
+        if (previewRef.current) {
+          setPreview(null);
+          return;
+        }
+        if (!isTypingTarget(event.target)) {
+          setSelection(emptySelection());
+        }
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "a" &&
+        !isTypingTarget(event.target)
+      ) {
+        event.preventDefault();
+        setSelection(
+          selectAllVisible(visibleEntriesRef.current.map((entry) => entry.path)),
+        );
       }
     };
     window.addEventListener("keydown", onKey);
@@ -487,10 +541,15 @@ export default function App() {
             currentPath={currentPath}
             thumbSize={thumbSize}
             sort={sort}
+            filter={filter}
+            allTags={allTags}
+            matchCount={visibleEntries.length}
+            totalCount={sortedEntries.length}
             onOpenFolder={() => void openFolder()}
             onNavigate={(path) => void loadFolder(path)}
             onThumbSize={(size) => setThumbSize(clampThumbSize(size))}
             onSort={(key: SortKey) => setSort((current) => nextSortState(current, key))}
+            onFilter={setFilter}
           />
           <Button variant="normal" onClick={() => setIgnoreSettingsOpen(true)}>
             無視パターン
@@ -512,18 +571,32 @@ export default function App() {
                 {message}
               </div>
             </div>
+          ) : isFilterActive(filter) && visibleEntries.length === 0 ? (
+            <div className="message">
+              <div>
+                <strong>一致する項目がありません</strong>
+                フィルタをクリアすると一覧に戻ります。
+              </div>
+            </div>
           ) : (
             <FileGrid
-              entries={sortedEntries}
-              selectedPath={selectedPath}
+              entries={visibleEntries}
+              selectedPaths={selectionSet(selection)}
               thumbnails={thumbnails}
               thumbSize={thumbSize}
               restoreScrollTop={restoreScrollTop}
               onScrollTop={(scrollTop) => {
                 scrollTopRef.current = scrollTop;
               }}
-              onSelect={(entry) => {
-                setSelectedPath(entry.path);
+              onSelect={(entry, modifiers) => {
+                setSelection((current) =>
+                  applyItemClick(
+                    current,
+                    entry.path,
+                    modifiers ?? { metaKey: false, shiftKey: false },
+                    visibleEntries.map((item) => item.path),
+                  ),
+                );
                 setResolution(null);
               }}
               onOpen={openEntry}
@@ -533,7 +606,11 @@ export default function App() {
         </div>
       </section>
       <PaneSplitter label="インスペクタの幅" onDrag={resizeInspector} />
-      <Inspector entry={selectedEntry} resolution={inspectorResolution} />
+      <Inspector
+        entry={selectedEntry}
+        selectedEntries={selectedEntries}
+        resolution={inspectorResolution}
+      />
       {preview && (
         <PreviewOverlay
           entry={preview}
