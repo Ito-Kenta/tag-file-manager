@@ -9,11 +9,13 @@
   --bg-hover: #e4e7ee;
   --bg-selected: #e4ebfb;
   --bg-thumb: #e6e9ef;
+  --bg-field: #dde1e8;
   --fg: #1c1f26;
   --fg-muted: #545d6e;
   --border: #c5cad6;
   --border-subtle: #d5d9e2;
   --border-control: #868e9e;
+  --pane-divider: #b7becc;
   --accent: #2454d6;
   --accent-fg: #ffffff;
   --danger: #b42318;
@@ -67,11 +69,13 @@
   --dark-bg-hover: #343b4a;
   --dark-bg-selected: #2a3658;
   --dark-bg-thumb: #2a2e37;
+  --dark-bg-field: #323844;
   --dark-fg: #eef1f6;
   --dark-fg-muted: #b4bccb;
   --dark-border: #4a5160;
   --dark-border-subtle: #343a46;
   --dark-border-control: #6b7384;
+  --dark-pane-divider: #5a6272;
   --dark-accent: #8aabff;
   --dark-accent-fg: #0f1420;
   --dark-danger: #ef8b7c;
@@ -98,11 +102,13 @@
     --bg-hover: var(--dark-bg-hover);
     --bg-selected: var(--dark-bg-selected);
     --bg-thumb: var(--dark-bg-thumb);
+    --bg-field: var(--dark-bg-field);
     --fg: var(--dark-fg);
     --fg-muted: var(--dark-fg-muted);
     --border: var(--dark-border);
     --border-subtle: var(--dark-border-subtle);
     --border-control: var(--dark-border-control);
+    --pane-divider: var(--dark-pane-divider);
     --accent: var(--dark-accent);
     --accent-fg: var(--dark-accent-fg);
     --danger: var(--dark-danger);
@@ -125,11 +131,13 @@
   --bg-hover: var(--dark-bg-hover);
   --bg-selected: var(--dark-bg-selected);
   --bg-thumb: var(--dark-bg-thumb);
+  --bg-field: var(--dark-bg-field);
   --fg: var(--dark-fg);
   --fg-muted: var(--dark-fg-muted);
   --border: var(--dark-border);
   --border-subtle: var(--dark-border-subtle);
   --border-control: var(--dark-border-control);
+  --pane-divider: var(--dark-pane-divider);
   --accent: var(--dark-accent);
   --accent-fg: var(--dark-accent-fg);
   --danger: var(--dark-danger);
@@ -247,16 +255,19 @@ textarea {
 .pane-splitter::after {
   content: "";
   position: absolute;
-  inset: 18% 3px;
-  border-radius: var(--radius-pill);
-  background: var(--border);
-  opacity: 0;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--pane-divider);
+  opacity: 1;
 }
 
 .pane-splitter:hover::after,
 .pane-splitter:active::after,
 .pane-splitter:focus-visible::after {
-  opacity: 1;
+  background: var(--accent);
 }
 
 .main {
@@ -407,7 +418,10 @@ textarea {
 .breadcrumb-link,
 .thumb,
 .pane-splitter::after,
-.star {
+.star,
+.inspector-editor input,
+.inspector-editor textarea,
+.tag-editor {
   transition:
     color var(--duration) var(--ease),
     background-color var(--duration) var(--ease),
@@ -521,8 +535,9 @@ textarea {
   background: var(--bg-hover);
 }
 
-.card.selected {
-  background: var(--bg-selected);
+.card.selected,
+.card.selected:hover {
+  background: transparent;
 }
 
 .card.selected .card-name {
@@ -540,7 +555,7 @@ textarea {
 }
 
 .card.selected .thumb {
-  box-shadow: inset 0 0 0 2px var(--accent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
 .thumb img,
@@ -635,11 +650,17 @@ textarea {
 .inspector-editor input,
 .inspector-editor textarea {
   width: 100%;
-  border: 1px solid var(--border-control);
-  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  background: var(--bg-field);
   color: var(--fg);
   border-radius: var(--radius-sm);
   padding: var(--space-1-5) var(--space-2);
+}
+
+.inspector-editor input:hover,
+.inspector-editor textarea:hover,
+.tag-editor:hover {
+  border-color: var(--border-control);
 }
 
 .inspector-editor textarea {
@@ -652,9 +673,13 @@ textarea {
   flex-wrap: wrap;
   gap: var(--space-1-5);
   padding: var(--space-1-5);
-  border: 1px solid var(--border-control);
-  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  background: var(--bg-field);
   border-radius: var(--radius-sm);
+}
+
+.tag-editor:focus-within {
+  border-color: var(--border-control);
 }
 
 .tag-editor input {
