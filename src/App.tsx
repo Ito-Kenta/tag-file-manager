@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { Button } from "./components/Button";
 import { FileGrid } from "./components/FileGrid";
 import { useFsWatch } from "./hooks/useFsWatch";
 import { Inspector } from "./components/Inspector";
@@ -442,9 +443,9 @@ export default function App() {
           <p>
             既存のフォルダ構成はそのままに、画像と動画を閲覧します。ファイルの移動や変更は行いません。
           </p>
-          <button className="btn btn-primary" onClick={() => void openFolder()}>
+          <Button variant="primary" onClick={() => void openFolder()}>
             フォルダを開く
-          </button>
+          </Button>
         </div>
       </div>
     );
@@ -455,8 +456,9 @@ export default function App() {
   return (
     <div
       className="app-shell"
+      data-app-shell
       style={{
-        gridTemplateColumns: `${panes.sidebar}px 6px minmax(0, 1fr) 6px ${panes.inspector}px`,
+        gridTemplateColumns: `${panes.sidebar}px 8px minmax(0, 1fr) 8px ${panes.inspector}px`,
       }}
     >
       <Sidebar

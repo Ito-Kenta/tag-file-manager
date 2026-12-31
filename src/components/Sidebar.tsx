@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { FolderNode } from "../lib/types";
 import { folderTitle, isTauriRuntime } from "../lib/paths";
 import { DEMO_FOLDERS } from "../demo/library";
+import { Button } from "./Button";
 
 type Props = {
   root: string;
@@ -49,13 +50,14 @@ function FolderTreeNode({ path, name, currentPath, onOpen, depth }: TreeProps) {
   return (
     <div>
       <div className="tree-row">
-        <button
+        <Button
+          variant="icon"
           className="tree-toggle"
           onClick={() => setExpanded((value) => !value)}
           aria-label={expanded ? "折りたたむ" : "展開"}
         >
           {expanded ? "▾" : "▸"}
-        </button>
+        </Button>
         <button
           className={`tree-item ${currentPath === path ? "active" : ""}`}
           onClick={() => onOpen(path)}
@@ -84,16 +86,18 @@ function FolderTreeNode({ path, name, currentPath, onOpen, depth }: TreeProps) {
 export function Sidebar({ root, currentPath, onOpen }: Props) {
   return (
     <aside className="sidebar">
-      <div className="sidebar-title" data-tauri-drag-region>
+      <div className="sidebar-title pane-header" data-tauri-drag-region>
         ライブラリ
       </div>
-      <FolderTreeNode
-        path={root}
-        name={folderTitle(root)}
-        currentPath={currentPath}
-        onOpen={onOpen}
-        depth={0}
-      />
+      <div className="pane-scroll sidebar-scroll" data-scroll-pane="sidebar">
+        <FolderTreeNode
+          path={root}
+          name={folderTitle(root)}
+          currentPath={currentPath}
+          onOpen={onOpen}
+          depth={0}
+        />
+      </div>
     </aside>
   );
 }

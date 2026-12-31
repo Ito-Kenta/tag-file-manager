@@ -1,6 +1,7 @@
 import { breadcrumbs } from "../lib/paths";
 import { THUMB_SIZE_MAX, THUMB_SIZE_MIN } from "../lib/layout";
 import type { SortKey, SortState } from "../lib/sort";
+import { Button } from "./Button";
 
 type Props = {
   root: string;
@@ -32,10 +33,10 @@ export function Toolbar({
   const crumbs = breadcrumbs(root, currentPath);
 
   return (
-    <header className="toolbar" data-tauri-drag-region>
-      <button className="btn btn-primary" onClick={onOpenFolder}>
+    <header className="toolbar" data-app-header data-tauri-drag-region>
+      <Button variant="primary" onClick={onOpenFolder}>
         フォルダを開く
-      </button>
+      </Button>
       <nav className="breadcrumbs" aria-label="パンくずリスト">
         {crumbs.map((crumb, index) => (
           <span key={crumb.path} className="breadcrumb-item">
@@ -63,14 +64,16 @@ export function Toolbar({
         {SORT_OPTIONS.map((option) => {
           const active = sort.key === option.key;
           return (
-            <button
+            <Button
               key={option.key}
-              className={`btn btn-sort ${active ? "active" : ""}`}
+              variant="normal"
+              className={`btn-sort ${active ? "active" : ""}`}
+              aria-pressed={active}
               onClick={() => onSort(option.key)}
             >
               {option.label}
               {active ? (sort.direction === "asc" ? " ↑" : " ↓") : ""}
-            </button>
+            </Button>
           );
         })}
       </div>
