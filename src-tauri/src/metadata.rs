@@ -211,6 +211,9 @@ impl MetadataStore {
         if link_meta.is_dir() {
             return self.follow_tree(path);
         }
+        if crate::ignore::is_ignored_under_watch_root(path, false) {
+            return Ok(Vec::new());
+        }
         if !link_meta.is_file() && !link_meta.file_type().is_symlink() {
             return Ok(Vec::new());
         }
@@ -275,6 +278,9 @@ impl MetadataStore {
                     Err(_) => continue,
                 };
                 if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if crate::ignore::is_ignored_under_watch_root(&child, meta.is_dir()) {
                     continue;
                 }
                 if meta.is_dir() {

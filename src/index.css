@@ -842,6 +842,89 @@ textarea {
   margin-top: 0;
 }
 
+.welcome-card .btn-normal {
+  margin-left: var(--space-2);
+}
+
+.settings-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  padding: var(--space-5);
+  background: rgb(12 14 18 / 40%);
+}
+
+.settings-dialog {
+  width: min(520px, 100%);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  box-shadow: var(--shadow);
+}
+
+.settings-dialog h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-lg);
+}
+
+.settings-help,
+.settings-error {
+  margin: 0 0 var(--space-3);
+  color: var(--fg-muted);
+  font-size: var(--font-size-md);
+}
+
+.settings-error {
+  color: var(--danger);
+}
+
+.settings-patterns {
+  display: block;
+  width: 100%;
+  min-height: 220px;
+  resize: vertical;
+  box-sizing: border-box;
+  margin-bottom: var(--space-3);
+  padding: var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-field);
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.45;
+}
+
+.settings-patterns:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.main-header {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.main-header .toolbar {
+  flex: 1;
+  min-width: 0;
+}
+
+.main-header > .btn-normal {
+  flex: 0 0 auto;
+  margin: calc(var(--titlebar-inset) + var(--space-2)) var(--space-3) 0 0;
+}
+
 html[data-tauri] {
   --titlebar-inset: 52px;
 }

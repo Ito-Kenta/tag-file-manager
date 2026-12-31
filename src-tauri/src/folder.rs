@@ -326,11 +326,26 @@ pub fn list_directory(
     }
 
     debug_assert!(!listing_uses_native_cloud_query());
+    if dir != root && crate::ignore::is_ignored(root, &dir, true) {
+        return Ok(ListDirectoryResponse {
+            path: dir.to_string_lossy().into_owned(),
+            parent: parent_within_root(root, &dir).map(|p| p.to_string_lossy().into_owned()),
+            entries: Vec::new(),
+        });
+    }
     let reader = fs::read_dir(&dir).map_err(AppError::from_io)?;
     let mut entries = Vec::new();
     for item in reader {
         let item = item.map_err(AppError::from_io)?;
-        if let Some(entry) = entry_from_path(&item.path(), show_hidden)? {
+        let path = item.path();
+        let is_dir = item
+            .file_type()
+            .map(|kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()))
+            .unwrap_or(false);
+        if crate::ignore::is_ignored(root, &path, is_dir) {
+            continue;
+        }
+        if let Some(entry) = entry_from_path(&path, show_hidden)? {
             entries.push(entry);
         }
     }
@@ -535,5 +550,32 @@ mod tests {
         let rows = probe_cloud_paths(dir.path(), &[file.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].1);
+    }
+
+    #[test]
+    fn listing_and_sidebar_omit_ignored_files_and_folders() {
+        let dir = tempdir().unwrap();
+        let settings_dir = tempdir().unwrap();
+        let root = dir.path();
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings_dir.path().join("ignore-patterns.json"),
+            &crate::ignore::default_patterns(),
+            Some(root),
+        );
+        fs::create_dir(root.join("Album")).unwrap();
+        fs::create_dir(root.join("node_modules")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        write_file(&root.join("photo.JPG"), b"not-a-real-jpeg");
+        write_file(&root.join(".DS_Store"), b"ds");
+        write_file(&root.join("scratch.tmp"), b"tmp");
+        write_file(&root.join("Thumbs.db"), b"thumbs");
+
+        let listing = list_directory(root, root, true).unwrap();
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Album", "photo.JPG"]);
+
+        let folders = list_child_folders(root, root, true).unwrap();
+        let folder_names: Vec<_> = folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(folder_names, vec!["Album"]);
     }
 }

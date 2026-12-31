@@ -185,6 +185,9 @@ fn generate_thumbnail_blocking(
     if meta.is_dir() {
         return Ok(unavailable());
     }
+    if crate::ignore::is_ignored(root, &path, false) {
+        return Ok(unavailable());
+    }
 
     let name = path
         .file_name()

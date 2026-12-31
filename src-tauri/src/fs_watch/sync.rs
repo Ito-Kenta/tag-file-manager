@@ -2,7 +2,8 @@ use super::scan::{path_is_under_root, snapshot_tree};
 use super::{FsChangeDto, FsChangeKind, FsWatchBatchDto};
 use crate::metadata::{MetadataRuntime, MetadataStore};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -160,12 +161,32 @@ pub fn apply_watch_batch(
         FsChangeKind::Removed => 3,
     });
 
+    let ignored_inodes = ignored_file_inodes(Path::new(&batch.root));
     for change in ordered {
+        if change.kind == FsChangeKind::Removed
+            && removed_inode_lives_at_ignored_path(store, &batch.root, &change, &ignored_inodes)?
+        {
+            continue;
+        }
+        if change_targets_ignored_path(&batch.root, &change) {
+            continue;
+        }
         for path in apply_change(store, &change)? {
             changed.insert(path);
         }
     }
     Ok(changed.into_iter().collect())
+}
+
+fn change_targets_ignored_path(root: &str, change: &FsChangeDto) -> bool {
+    let root = Path::new(root);
+    if crate::ignore::is_ignored(root, Path::new(&change.path), change.is_dir) {
+        return true;
+    }
+    change
+        .from_path
+        .as_deref()
+        .is_some_and(|from| crate::ignore::is_ignored(root, Path::new(from), change.is_dir))
 }
 
 fn apply_change(
@@ -220,11 +241,17 @@ fn reconcile_root(
         .collect();
     let mut changed = BTreeSet::new();
     let mut missing_file_ids = BTreeSet::new();
+    let ignored_inodes = ignored_file_inodes(&root_path);
 
     for row in &bound {
         let Some(last_path) = row.last_path.as_deref() else {
             continue;
         };
+        // Ignored files stay bound: do not fingerprint them and do not mark
+        // them missing just because the current ignore list hides them.
+        if crate::ignore::is_ignored(&root_path, Path::new(last_path), false) {
+            continue;
+        }
         if existing.contains(last_path) || Path::new(last_path).symlink_metadata().is_ok() {
             if snapshot_by_path.get(last_path).is_some_and(|entry| {
                 snapshot_identity_matches(row, entry)
@@ -235,6 +262,14 @@ fn reconcile_root(
             for path in store.follow_existing_at(Path::new(last_path))? {
                 changed.insert(path);
             }
+            continue;
+        }
+        // The visible path is gone, but the same inode may now sit at an
+        // ignored name such as photo.tmp. Keep the binding in that case.
+        if row
+            .file_id
+            .is_some_and(|file_id| ignored_inodes.contains_key(&file_id))
+        {
             continue;
         }
         if let Some(file_id) = row.file_id {
@@ -259,6 +294,9 @@ fn reconcile_root(
             if !path_is_under_root(&root_path, Path::new(&entry.path)) {
                 continue;
             }
+            if crate::ignore::is_ignored(&root_path, Path::new(&entry.path), entry.is_dir) {
+                continue;
+            }
             for path in store.follow_existing_at(Path::new(&entry.path))? {
                 changed.insert(path);
             }
@@ -266,6 +304,69 @@ fn reconcile_root(
     }
 
     Ok(changed.into_iter().collect())
+}
+
+/// Collect inodes of ignored files without descending into ignored directories.
+fn ignored_file_inodes(root: &Path) -> HashMap<u64, PathBuf> {
+    let mut found = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let reader = match fs::read_dir(&dir) {
+            Ok(reader) => reader,
+            Err(_) => continue,
+        };
+        for item in reader.flatten() {
+            let path = item.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            let is_symlink = meta.file_type().is_symlink();
+            let is_dir = meta.is_dir();
+            if crate::ignore::is_ignored(root, &path, is_dir) {
+                if !is_dir {
+                    if let Some(inode) = metadata_inode(&meta) {
+                        found.insert(inode, path);
+                    }
+                }
+                continue;
+            }
+            if is_dir && !is_symlink {
+                stack.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn metadata_inode(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn removed_inode_lives_at_ignored_path(
+    store: &MetadataStore,
+    root: &str,
+    change: &FsChangeDto,
+    ignored_inodes: &HashMap<u64, PathBuf>,
+) -> Result<bool, crate::error::AppError> {
+    if Path::new(&change.path).symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let inode = match change.inode {
+        Some(inode) => Some(inode),
+        None => store.bound_at(&change.path)?.and_then(|row| row.file_id),
+    };
+    let _ = root;
+    Ok(inode.is_some_and(|inode| ignored_inodes.contains_key(&inode)))
 }
 
 /// Cheap identity check used only to skip fingerprinting on overflow.
@@ -754,5 +855,94 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert!(merged[0].overflow);
         assert!(merged[0].changes.is_empty());
+    }
+
+    #[test]
+    fn ignored_file_keeps_existing_metadata_and_is_not_marked_missing() {
+        let (dir, store) = store();
+        let file = dir.path().join("keep-me.jpg");
+        fs::write(&file, b"photo").unwrap();
+        store
+            .set_metadata(
+                &file,
+                vec!["残す".into()],
+                Some("note".into()),
+                Some(4),
+                None,
+            )
+            .unwrap();
+        let settings = dir.path().join("ignore-patterns.json");
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings,
+            &["keep-me.jpg".into()],
+            Some(dir.path()),
+        );
+
+        apply_watch_batch(
+            &store,
+            &batch(
+                dir.path(),
+                vec![change(&file, FsChangeKind::Removed, None, false)],
+            ),
+        )
+        .unwrap();
+        apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
+
+        let loaded = store.get_metadata(&file).unwrap();
+        assert_eq!(loaded.tags, vec!["残す".to_string()]);
+        assert_eq!(loaded.notes.as_deref(), Some("note"));
+        assert_eq!(loaded.rating, Some(4));
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 0);
+        let stored = crate::metadata::normalize_watch_path(&file);
+        let record = db.find_by_path(&stored.to_string_lossy()).unwrap();
+        assert!(record.is_some());
+        assert_eq!(
+            record.unwrap().last_path.as_deref(),
+            Some(stored.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn overflow_reconcile_keeps_binding_when_inode_moves_to_ignored_name() {
+        let (dir, store) = store();
+        let original = dir.path().join("photo.jpg");
+        fs::write(&original, b"photo").unwrap();
+        store
+            .set_metadata(
+                &original,
+                vec!["残す".into()],
+                Some("note".into()),
+                Some(3),
+                None,
+            )
+            .unwrap();
+        let row_id = {
+            let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+            let stored = crate::metadata::normalize_watch_path(&original);
+            db.find_by_path(&stored.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let settings_dir = tempfile::tempdir().unwrap();
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings_dir.path().join("ignore-patterns.json"),
+            &crate::ignore::default_patterns(),
+            Some(dir.path()),
+        );
+
+        let ignored = dir.path().join("photo.tmp");
+        fs::rename(&original, &ignored).unwrap();
+        apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
+
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 0);
+        let record = db.find_by_id_for_test(row_id).unwrap().unwrap();
+        assert!(record.last_path.is_some());
+        let stored = db.load_metadata_for_test(row_id).unwrap();
+        assert_eq!(stored.tags, vec!["残す".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("note"));
+        assert_eq!(stored.rating, Some(3));
     }
 }

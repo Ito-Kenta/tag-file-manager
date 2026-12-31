@@ -36,6 +36,7 @@ describe("app shell layout", () => {
     const center = await waitFor(() => pane("center"));
     expect(header).toBeTruthy();
     expect(header?.textContent).toContain("フォルダを開く");
+    expect(screen.getByRole("button", { name: "無視パターン" })).toBeTruthy();
     expect(header?.querySelector("[aria-label='パンくずリスト']")).toBeTruthy();
     expect(header?.querySelector("input[type='range']")).toBeTruthy();
     expect(header?.querySelector("[aria-label='並び替え']")).toBeTruthy();

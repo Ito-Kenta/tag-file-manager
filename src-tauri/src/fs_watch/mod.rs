@@ -2,7 +2,7 @@ mod batch;
 mod flags;
 #[cfg(target_os = "macos")]
 mod macos;
-mod persist;
+pub(crate) mod persist;
 mod scan;
 mod sync;
 
@@ -17,7 +17,9 @@ use persist::{
     generation_is_current, is_app_internal_path, load_store, merge_save_checkpoint, PersistClock,
     ResumeDecision, WatchCheckpoint,
 };
-use scan::{diff_snapshots, filter_under_root, path_is_under_root, snapshot_tree};
+use scan::{
+    diff_snapshots, filter_ignored_changes, filter_under_root, path_is_under_root, snapshot_tree,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -116,6 +118,7 @@ pub fn on_root_selected(app: &AppHandle, root: &Path) {
     if !canonical.is_dir() {
         return;
     }
+    crate::ignore::set_watch_root(Some(canonical.clone()));
     start_watching(app.clone(), &state, canonical);
 }
 
@@ -565,7 +568,7 @@ fn emit_batch(
     let overflow = batch.overflow;
     let payload = FsWatchBatchDto {
         root: root.to_string_lossy().into_owned(),
-        changes: filter_under_root(root, batch.changes)
+        changes: filter_ignored_changes(root, filter_under_root(root, batch.changes))
             .into_iter()
             .map(FsChangeDto::from)
             .collect(),
@@ -622,7 +625,7 @@ fn emit_scan_diff(
         return;
     }
 
-    let mut changes = diff_snapshots(previous, &current);
+    let mut changes = filter_ignored_changes(root, diff_snapshots(previous, &current));
     let overflow = changes.len() > DEFAULT_MAX_PATHS;
     if overflow {
         changes.clear();
@@ -855,5 +858,102 @@ mod tests {
         let internal = persist::app_support_dir().join("fs-watch.json");
         assert!(is_app_internal_path(&internal));
         assert!(!is_app_internal_path(Path::new("/photos/a.jpg")));
+    }
+
+    #[test]
+    fn rename_to_ignored_name_pairs_before_ignore_and_keeps_metadata() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("metadata.sqlite");
+        let store = crate::metadata::MetadataStore::open(&db_path).unwrap();
+        let original = dir.path().join("photo.jpg");
+        fs::write(&original, b"photo").unwrap();
+        store
+            .set_metadata(
+                &original,
+                vec!["残す".into()],
+                Some("note".into()),
+                Some(5),
+                None,
+            )
+            .unwrap();
+        let row_id = {
+            let db = crate::meta_db::MetaDb::open(&db_path).unwrap();
+            let stored = crate::metadata::normalize_watch_path(&original);
+            db.find_by_path(&stored.to_string_lossy())
+                .unwrap()
+                .unwrap()
+                .id
+        };
+
+        let settings_dir = tempdir().unwrap();
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings_dir.path().join("ignore-patterns.json"),
+            &crate::ignore::default_patterns(),
+            Some(dir.path()),
+        );
+
+        let ignored = dir.path().join("photo.tmp");
+        fs::rename(&original, &ignored).unwrap();
+
+        let mut batcher = EventBatcher::new();
+        let mut awaiting_history = false;
+        let mut force_scan = false;
+        let mut source = "live".to_string();
+        ingest_events(
+            dir.path(),
+            vec![
+                RawFsEvent {
+                    path: original.clone(),
+                    flags: flags::FLAG_ITEM_RENAMED | flags::FLAG_ITEM_IS_FILE,
+                    event_id: 11,
+                    is_dir: false,
+                },
+                RawFsEvent {
+                    path: ignored.clone(),
+                    flags: flags::FLAG_ITEM_RENAMED | flags::FLAG_ITEM_IS_FILE,
+                    event_id: 12,
+                    is_dir: false,
+                },
+            ],
+            &mut batcher,
+            &mut awaiting_history,
+            &mut force_scan,
+            &mut source,
+            0,
+        );
+        let flushed = batcher.flush().expect("rename batch");
+        assert!(
+            flushed
+                .changes
+                .iter()
+                .any(|change| change.path.ends_with("photo.tmp")),
+            "ignored rename destination must survive until pairing: {:?}",
+            flushed.changes
+        );
+
+        let visible = filter_ignored_changes(dir.path(), flushed.changes);
+        assert!(!visible
+            .iter()
+            .any(|change| change.path.ends_with("photo.tmp")));
+        sync::apply_watch_batch(
+            &store,
+            &sync::WatchSyncBatch {
+                root: dir.path().to_string_lossy().into_owned(),
+                changes: visible.into_iter().map(FsChangeDto::from).collect(),
+                overflow: false,
+                rescan_required: false,
+                generation: 1,
+            },
+        )
+        .unwrap();
+
+        let db = crate::meta_db::MetaDb::open(&db_path).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 0);
+        let record = db.find_by_id_for_test(row_id).unwrap().unwrap();
+        assert!(record.last_path.is_some());
+        let stored = db.load_metadata_for_test(row_id).unwrap();
+        assert_eq!(stored.tags, vec!["残す".to_string()]);
+        assert_eq!(stored.notes.as_deref(), Some("note"));
+        assert_eq!(stored.rating, Some(5));
     }
 }
