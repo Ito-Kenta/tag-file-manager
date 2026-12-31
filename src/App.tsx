@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Button } from "./components/Button";
+import { IgnoreSettingsDialog } from "./components/IgnoreSettingsDialog";
 import { FileGrid } from "./components/FileGrid";
 import { useFsWatch } from "./hooks/useFsWatch";
 import { Inspector } from "./components/Inspector";
@@ -92,6 +93,8 @@ export default function App() {
   const selectedPathRef = useRef(selectedPath);
   const scrollTopRef = useRef(0);
   const [restoreScrollTop, setRestoreScrollTop] = useState<number | null>(null);
+  const [ignoreSettingsOpen, setIgnoreSettingsOpen] = useState(false);
+  const [ignoreEpoch, setIgnoreEpoch] = useState(0);
 
   const sortedEntries = useMemo(() => sortEntries(entries, sort), [entries, sort]);
   const selectedEntry =
@@ -446,7 +449,16 @@ export default function App() {
           <Button variant="primary" onClick={() => void openFolder()}>
             フォルダを開く
           </Button>
+          <Button variant="normal" onClick={() => setIgnoreSettingsOpen(true)}>
+            無視パターン
+          </Button>
         </div>
+        {ignoreSettingsOpen && (
+          <IgnoreSettingsDialog
+            onClose={() => setIgnoreSettingsOpen(false)}
+            onSaved={() => undefined}
+          />
+        )}
       </div>
     );
   }
@@ -462,23 +474,28 @@ export default function App() {
       }}
     >
       <Sidebar
-        key={sidebarInstanceKey(root)}
+        key={`${sidebarInstanceKey(root)}:${ignoreEpoch}`}
         root={root}
         currentPath={currentPath}
         onOpen={(path) => void loadFolder(path)}
       />
       <PaneSplitter label="サイドバーの幅" onDrag={resizeSidebar} />
       <section className="main">
-        <Toolbar
-          root={root}
-          currentPath={currentPath}
-          thumbSize={thumbSize}
-          sort={sort}
-          onOpenFolder={() => void openFolder()}
-          onNavigate={(path) => void loadFolder(path)}
-          onThumbSize={(size) => setThumbSize(clampThumbSize(size))}
-          onSort={(key: SortKey) => setSort((current) => nextSortState(current, key))}
-        />
+        <div className="main-header">
+          <Toolbar
+            root={root}
+            currentPath={currentPath}
+            thumbSize={thumbSize}
+            sort={sort}
+            onOpenFolder={() => void openFolder()}
+            onNavigate={(path) => void loadFolder(path)}
+            onThumbSize={(size) => setThumbSize(clampThumbSize(size))}
+            onSort={(key: SortKey) => setSort((current) => nextSortState(current, key))}
+          />
+          <Button variant="normal" onClick={() => setIgnoreSettingsOpen(true)}>
+            無視パターン
+          </Button>
+        </div>
         <div className="content">
           {loading ? (
             <div className="message">読み込み中…</div>
@@ -522,6 +539,15 @@ export default function App() {
           entry={preview}
           src={demo ? demoPreviewSrc(preview.path) : undefined}
           onClose={() => setPreview(null)}
+        />
+      )}
+      {ignoreSettingsOpen && (
+        <IgnoreSettingsDialog
+          onClose={() => setIgnoreSettingsOpen(false)}
+          onSaved={() => {
+            setIgnoreEpoch((value) => value + 1);
+            void refreshFolder(selectedPathRef.current);
+          }}
         />
       )}
     </div>

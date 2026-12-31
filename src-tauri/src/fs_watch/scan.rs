@@ -57,6 +57,9 @@ pub fn snapshot_tree(root: &Path) -> std::io::Result<Vec<SnapshotEntry>> {
             };
             let is_symlink = meta.file_type().is_symlink();
             let is_dir = meta.is_dir();
+            if crate::ignore::is_ignored(&root, &path, is_dir) {
+                continue;
+            }
             out.push(SnapshotEntry {
                 path: path.to_string_lossy().into_owned(),
                 inode: metadata_inode(&meta),
@@ -204,6 +207,23 @@ pub fn filter_under_root(root: &Path, changes: Vec<PendingChange>) -> Vec<Pendin
         .collect()
 }
 
+pub fn filter_ignored_changes(root: &Path, changes: Vec<PendingChange>) -> Vec<PendingChange> {
+    changes
+        .into_iter()
+        .filter(|change| !change_is_ignored(root, change))
+        .collect()
+}
+
+pub fn change_is_ignored(root: &Path, change: &PendingChange) -> bool {
+    if crate::ignore::is_ignored(root, Path::new(&change.path), change.is_dir) {
+        return true;
+    }
+    change
+        .from_path
+        .as_ref()
+        .is_some_and(|from| crate::ignore::is_ignored(root, Path::new(from), change.is_dir))
+}
+
 fn metadata_modified_ms(meta: &fs::Metadata) -> Option<u64> {
     meta.modified()
         .ok()
@@ -346,5 +366,32 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].path, "/photos/a.jpg");
         assert!(!path_is_under_root(root, Path::new("/photos2/b.jpg")));
+    }
+
+    #[test]
+    fn snapshot_skips_ignored_directories_without_descending() {
+        let dir = tempdir().unwrap();
+        let settings_dir = tempdir().unwrap();
+        let root = dir.path();
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings_dir.path().join("ignore-patterns.json"),
+            &crate::ignore::default_patterns(),
+            Some(root),
+        );
+        write_file(&root.join("keep.jpg"), b"abc");
+        fs::create_dir(root.join("node_modules")).unwrap();
+        write_file(&root.join("node_modules").join("hidden.jpg"), b"nope");
+        fs::create_dir(root.join(".git")).unwrap();
+        write_file(&root.join(".git").join("config"), b"git");
+        write_file(&root.join(".DS_Store"), b"ds");
+        write_file(&root.join("scratch.tmp"), b"tmp");
+
+        let snap = snapshot_tree(root).unwrap();
+        let paths: Vec<_> = snap.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("keep.jpg")));
+        assert!(!paths.iter().any(|p| p.contains("node_modules")));
+        assert!(!paths.iter().any(|p| p.contains(".git")));
+        assert!(!paths.iter().any(|p| p.ends_with(".DS_Store")));
+        assert!(!paths.iter().any(|p| p.ends_with("scratch.tmp")));
     }
 }

@@ -2,7 +2,7 @@ mod batch;
 mod flags;
 #[cfg(target_os = "macos")]
 mod macos;
-mod persist;
+pub(crate) mod persist;
 mod scan;
 mod sync;
 
@@ -17,7 +17,9 @@ use persist::{
     generation_is_current, is_app_internal_path, load_store, merge_save_checkpoint, PersistClock,
     ResumeDecision, WatchCheckpoint,
 };
-use scan::{diff_snapshots, filter_under_root, path_is_under_root, snapshot_tree};
+use scan::{
+    diff_snapshots, filter_ignored_changes, filter_under_root, path_is_under_root, snapshot_tree,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -116,6 +118,7 @@ pub fn on_root_selected(app: &AppHandle, root: &Path) {
     if !canonical.is_dir() {
         return;
     }
+    crate::ignore::set_watch_root(Some(canonical.clone()));
     start_watching(app.clone(), &state, canonical);
 }
 
@@ -449,6 +452,12 @@ fn ingest_events(
                 if event.path.as_os_str().is_empty()
                     || !path_is_under_root(root, &event.path)
                     || is_app_internal_path(&event.path)
+                    || crate::ignore::is_ignored(
+                        root,
+                        &event.path,
+                        flags::item_is_dir(event.flags)
+                            || (event.is_dir && !flags::item_is_file(event.flags)),
+                    )
                 {
                     continue;
                 }
@@ -565,7 +574,7 @@ fn emit_batch(
     let overflow = batch.overflow;
     let payload = FsWatchBatchDto {
         root: root.to_string_lossy().into_owned(),
-        changes: filter_under_root(root, batch.changes)
+        changes: filter_ignored_changes(root, filter_under_root(root, batch.changes))
             .into_iter()
             .map(FsChangeDto::from)
             .collect(),
@@ -622,7 +631,7 @@ fn emit_scan_diff(
         return;
     }
 
-    let mut changes = diff_snapshots(previous, &current);
+    let mut changes = filter_ignored_changes(root, diff_snapshots(previous, &current));
     let overflow = changes.len() > DEFAULT_MAX_PATHS;
     if overflow {
         changes.clear();

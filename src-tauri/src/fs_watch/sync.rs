@@ -161,11 +161,25 @@ pub fn apply_watch_batch(
     });
 
     for change in ordered {
+        if change_targets_ignored_path(&batch.root, &change) {
+            continue;
+        }
         for path in apply_change(store, &change)? {
             changed.insert(path);
         }
     }
     Ok(changed.into_iter().collect())
+}
+
+fn change_targets_ignored_path(root: &str, change: &FsChangeDto) -> bool {
+    let root = Path::new(root);
+    if crate::ignore::is_ignored(root, Path::new(&change.path), change.is_dir) {
+        return true;
+    }
+    change
+        .from_path
+        .as_deref()
+        .is_some_and(|from| crate::ignore::is_ignored(root, Path::new(from), change.is_dir))
 }
 
 fn apply_change(
@@ -225,6 +239,11 @@ fn reconcile_root(
         let Some(last_path) = row.last_path.as_deref() else {
             continue;
         };
+        // Ignored files stay bound: do not fingerprint them and do not mark
+        // them missing just because the current ignore list hides them.
+        if crate::ignore::is_ignored(&root_path, Path::new(last_path), false) {
+            continue;
+        }
         if existing.contains(last_path) || Path::new(last_path).symlink_metadata().is_ok() {
             if snapshot_by_path.get(last_path).is_some_and(|entry| {
                 snapshot_identity_matches(row, entry)
@@ -257,6 +276,9 @@ fn reconcile_root(
                 continue;
             }
             if !path_is_under_root(&root_path, Path::new(&entry.path)) {
+                continue;
+            }
+            if crate::ignore::is_ignored(&root_path, Path::new(&entry.path), entry.is_dir) {
                 continue;
             }
             for path in store.follow_existing_at(Path::new(&entry.path))? {
@@ -754,5 +776,51 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert!(merged[0].overflow);
         assert!(merged[0].changes.is_empty());
+    }
+
+    #[test]
+    fn ignored_file_keeps_existing_metadata_and_is_not_marked_missing() {
+        let (dir, store) = store();
+        let file = dir.path().join("keep-me.jpg");
+        fs::write(&file, b"photo").unwrap();
+        store
+            .set_metadata(
+                &file,
+                vec!["残す".into()],
+                Some("note".into()),
+                Some(4),
+                None,
+            )
+            .unwrap();
+        let settings = dir.path().join("ignore-patterns.json");
+        let _guard = crate::ignore::IgnoreTestGuard::install(
+            settings,
+            &["keep-me.jpg".into()],
+            Some(dir.path()),
+        );
+
+        apply_watch_batch(
+            &store,
+            &batch(
+                dir.path(),
+                vec![change(&file, FsChangeKind::Removed, None, false)],
+            ),
+        )
+        .unwrap();
+        apply_watch_batch(&store, &overflow_batch(dir.path())).unwrap();
+
+        let loaded = store.get_metadata(&file).unwrap();
+        assert_eq!(loaded.tags, vec!["残す".to_string()]);
+        assert_eq!(loaded.notes.as_deref(), Some("note"));
+        assert_eq!(loaded.rating, Some(4));
+        let db = crate::meta_db::MetaDb::open(&dir.path().join("metadata.sqlite")).unwrap();
+        assert_eq!(db.missing_row_count_for_test().unwrap(), 0);
+        let stored = crate::metadata::normalize_watch_path(&file);
+        let record = db.find_by_path(&stored.to_string_lossy()).unwrap();
+        assert!(record.is_some());
+        assert_eq!(
+            record.unwrap().last_path.as_deref(),
+            Some(stored.to_string_lossy().as_ref())
+        );
     }
 }
