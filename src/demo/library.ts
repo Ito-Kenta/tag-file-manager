@@ -42,6 +42,22 @@ export const DEMO_FOLDERS: FolderNode[] = [
   { name: "2025", path: "/Demo/2025" },
   { name: "2026", path: "/Demo/2026" },
   { name: "未整理", path: "/Demo/未整理" },
+  { name: "会議", path: "/Demo/会議" },
+  { name: "領収書", path: "/Demo/領収書" },
+  { name: "名刺", path: "/Demo/名刺" },
+  { name: "地図", path: "/Demo/地図" },
+  { name: "レシピ", path: "/Demo/レシピ" },
+  { name: "スケッチ", path: "/Demo/スケッチ" },
+  { name: "録音", path: "/Demo/録音" },
+  { name: "バックアップ", path: "/Demo/バックアップ" },
+  { name: "請求書", path: "/Demo/請求書" },
+  { name: "契約", path: "/Demo/契約" },
+  { name: "見積", path: "/Demo/見積" },
+  { name: "議事録", path: "/Demo/議事録" },
+  { name: "提案", path: "/Demo/提案" },
+  { name: "素材写真", path: "/Demo/素材写真" },
+  { name: "ロゴ", path: "/Demo/ロゴ" },
+  { name: "アイコン", path: "/Demo/アイコン" },
 ];
 
 const DEMO_BASE_ENTRIES: DirEntry[] = [

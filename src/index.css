@@ -235,6 +235,9 @@ textarea {
   padding: var(--titlebar-inset) var(--space-3) 0;
   background: var(--bg);
   min-width: 0;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  padding-bottom: 8px;
 }
 
 .breadcrumbs {
@@ -296,6 +299,7 @@ textarea {
 .sort-group {
   display: flex;
   gap: 4px;
+  flex: 0 0 auto;
 }
 
 .btn {
@@ -305,6 +309,8 @@ textarea {
   border-radius: var(--btn-radius);
   padding: 5px 9px;
   cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .btn:disabled {
