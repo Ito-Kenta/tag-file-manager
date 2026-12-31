@@ -90,6 +90,7 @@ export function FileGrid({
     <div
       ref={parentRef}
       className="grid-scroll"
+      data-scroll-pane="center"
       onScroll={(event) => onScrollTop?.(event.currentTarget.scrollTop)}
     >
       <div

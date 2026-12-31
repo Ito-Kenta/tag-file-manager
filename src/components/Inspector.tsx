@@ -40,40 +40,44 @@ export function Inspector({ entry, resolution }: Props) {
 
   return (
     <aside className="inspector">
-      <h2>情報</h2>
-      {!entry ? (
-        <p className="inspector-empty">項目を選択すると詳細を表示します。</p>
-      ) : (
-        <>
-          <dl className="inspector-list">
-            <div>
-              <dt>ファイル名</dt>
-              <dd>{entry.name}</dd>
-            </div>
-            <div>
-              <dt>サイズ</dt>
-              <dd>{entry.kind === "folder" ? "—" : formatBytes(entry.identity.size)}</dd>
-            </div>
-            <div>
-              <dt>種類</dt>
-              <dd>{kindLabel(entry.kind, entry.extension)}</dd>
-            </div>
-            <div>
-              <dt>更新日時</dt>
-              <dd>{formatModified(entry.identity.modifiedMs)}</dd>
-            </div>
-            <div>
-              <dt>解像度</dt>
-              <dd>
-                {entry.kind === "image" || entry.kind === "video"
-                  ? formatResolution(resolution?.width, resolution?.height)
-                  : "—"}
-              </dd>
-            </div>
-          </dl>
-          {editablePath ? <MetadataEditor key={editablePath} path={editablePath} /> : null}
-        </>
-      )}
+      <div className="inspector-header pane-header" data-tauri-drag-region>
+        <h2>情報</h2>
+      </div>
+      <div className="pane-scroll inspector-scroll" data-scroll-pane="inspector">
+        {!entry ? (
+          <p className="inspector-empty">項目を選択すると詳細を表示します。</p>
+        ) : (
+          <>
+            <dl className="inspector-list">
+              <div>
+                <dt>ファイル名</dt>
+                <dd>{entry.name}</dd>
+              </div>
+              <div>
+                <dt>サイズ</dt>
+                <dd>{entry.kind === "folder" ? "—" : formatBytes(entry.identity.size)}</dd>
+              </div>
+              <div>
+                <dt>種類</dt>
+                <dd>{kindLabel(entry.kind, entry.extension)}</dd>
+              </div>
+              <div>
+                <dt>更新日時</dt>
+                <dd>{formatModified(entry.identity.modifiedMs)}</dd>
+              </div>
+              <div>
+                <dt>解像度</dt>
+                <dd>
+                  {entry.kind === "image" || entry.kind === "video"
+                    ? formatResolution(resolution?.width, resolution?.height)
+                    : "—"}
+                </dd>
+              </div>
+            </dl>
+            {editablePath ? <MetadataEditor key={editablePath} path={editablePath} /> : null}
+          </>
+        )}
+      </div>
     </aside>
   );
 }
@@ -363,7 +367,7 @@ function MetadataEditor({ path }: { path: string }) {
               {tag}
               <button
                 type="button"
-                className="tag-remove"
+                className="btn btn-icon tag-remove"
                 aria-label={`${tag}を削除`}
                 disabled={fieldsDisabled}
                 onClick={() => deleteTag(tag)}
@@ -421,7 +425,7 @@ function MetadataEditor({ path }: { path: string }) {
                   type="button"
                   role="option"
                   aria-selected={index === activeSuggestion}
-                  className={index === activeSuggestion ? "active" : undefined}
+                  className={`btn btn-normal${index === activeSuggestion ? " active" : ""}`}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => commitTag(tag)}
                 >
@@ -445,7 +449,7 @@ function MetadataEditor({ path }: { path: string }) {
               <button
                 key={value}
                 type="button"
-                className={filled ? "star filled" : "star"}
+                className={filled ? "btn btn-icon star filled" : "btn btn-icon star"}
                 aria-label={`${value}つ星`}
                 aria-pressed={filled}
                 disabled={fieldsDisabled}
@@ -497,7 +501,7 @@ function MetadataEditor({ path }: { path: string }) {
           {isHttpUrl(draft.sourceUrl) ? (
             <button
               type="button"
-              className="url-open"
+              className="btn btn-normal url-open"
               disabled={fieldsDisabled}
               onClick={() => {
                 void openSourceUrl(draft.sourceUrl).catch((cause) => {
@@ -516,7 +520,7 @@ function MetadataEditor({ path }: { path: string }) {
         ) : isHttpUrl(saved.sourceUrl ?? "") ? (
           <button
             type="button"
-            className="url-link"
+            className="btn btn-normal url-link"
             onClick={() => {
               void openSourceUrl(saved.sourceUrl ?? "").catch((cause) => {
                 setError(metadataErrorMessage(cause));

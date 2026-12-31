@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DirEntry } from "../lib/types";
 import { mediaSrc } from "../lib/mediaSrc";
+import { Button } from "./Button";
 
 type Props = {
   entry: DirEntry;
@@ -54,9 +55,9 @@ export function PreviewOverlay({ entry, src, onClose }: Props) {
   return (
     <div className="preview" role="dialog" aria-modal="true">
       <div className="preview-bar">
-        <button className="btn" onClick={onClose}>
+        <Button variant="normal" onClick={onClose}>
           閉じる
-        </button>
+        </Button>
         <strong>{entry.name}</strong>
       </div>
       <div className="preview-stage">
@@ -87,9 +88,9 @@ export function PreviewOverlay({ entry, src, onClose }: Props) {
       </div>
       {showVideoControls && (
         <div className="preview-controls">
-          <button className="btn" onClick={togglePlay}>
+          <Button variant="normal" onClick={togglePlay}>
             {playing ? "一時停止" : "再生"}
-          </button>
+          </Button>
           <input
             className="seek"
             type="range"
