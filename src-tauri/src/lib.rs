@@ -100,6 +100,8 @@ pub fn run() {
             meta_commands::set_file_metadata,
             meta_commands::rebind_file_metadata,
             meta_commands::set_file_full_hash,
+            meta_commands::list_all_tags,
+            meta_commands::open_source_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

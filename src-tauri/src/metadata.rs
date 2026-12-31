@@ -7,8 +7,9 @@ use crate::fingerprint::{
 const MAX_CANDIDATES: usize = 10;
 use crate::meta_db::{
     find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
-    find_missing_by_partial_hash_tx, mark_missing, purge_empty_missing_tx, save_metadata,
-    set_full_hash, upsert_fingerprint, validate_rating, FileRecord, MetaDb, StoredMetadata,
+    find_missing_by_partial_hash_tx, list_all_tags, mark_missing, normalize_source_url,
+    purge_empty_missing_tx, save_metadata, set_full_hash, upsert_fingerprint, validate_rating,
+    FileRecord, MetaDb, StoredMetadata,
 };
 use serde::Serialize;
 use std::fs;
@@ -126,6 +127,7 @@ impl MetadataStore {
         source_url: Option<String>,
     ) -> Result<FileMetadataDto, AppError> {
         validate_rating(rating)?;
+        let source_url = normalize_source_url(source_url.as_deref())?;
         self.write_bound(
             path,
             Some(MetadataWrite {
@@ -140,6 +142,11 @@ impl MetadataStore {
 
     pub fn rebind(&self, path: &Path) -> Result<FileMetadataDto, AppError> {
         self.write_bound(path, None, true)
+    }
+
+    pub fn list_all_tags(&self) -> Result<Vec<String>, AppError> {
+        let db = self.db.lock().expect("metadata db lock");
+        db.with_read(list_all_tags)
     }
 
     pub fn set_full_hash_for_path(
@@ -1345,5 +1352,57 @@ mod tests {
         let loaded = store.get_metadata(&file).unwrap();
         assert_eq!(loaded.tags, vec!["ok".to_string()]);
         assert_eq!(loaded.rating, Some(3));
+    }
+
+    #[test]
+    fn lists_tags_saved_on_files() {
+        let (dir, store) = store();
+        let first = dir.path().join("a.bin");
+        let second = dir.path().join("b.bin");
+        fs::write(&first, b"aaa").unwrap();
+        fs::write(&second, b"bbb").unwrap();
+        store
+            .set_metadata(&first, vec!["旅行".into(), "海".into()], None, None, None)
+            .unwrap();
+        store
+            .set_metadata(&second, vec!["海".into(), "仕事".into()], None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.list_all_tags().unwrap(),
+            vec!["仕事".to_string(), "旅行".to_string(), "海".to_string()]
+        );
+    }
+
+    #[test]
+    fn invalid_source_url_does_not_write_metadata() {
+        let (dir, store) = store();
+        let file = dir.path().join("linked.bin");
+        fs::write(&file, b"abc").unwrap();
+        store
+            .set_metadata(
+                &file,
+                vec!["keep".into()],
+                None,
+                Some(2),
+                Some("https://example.com/keep".into()),
+            )
+            .unwrap();
+        let err = store
+            .set_metadata(
+                &file,
+                vec!["nope".into()],
+                None,
+                Some(1),
+                Some("javascript:alert(1)".into()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("参照元URL"));
+        let loaded = store.get_metadata(&file).unwrap();
+        assert_eq!(loaded.tags, vec!["keep".to_string()]);
+        assert_eq!(loaded.rating, Some(2));
+        assert_eq!(
+            loaded.source_url.as_deref(),
+            Some("https://example.com/keep")
+        );
     }
 }
