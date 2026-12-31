@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { DirEntry } from "../lib/types";
 import { kindLabel } from "../lib/fileKind";
@@ -14,6 +14,8 @@ type Props = {
   onSelect: (entry: DirEntry) => void;
   onOpen: (entry: DirEntry) => void;
   onVisibleEntries: (entries: DirEntry[]) => void;
+  restoreScrollTop?: number | null;
+  onScrollTop?: (scrollTop: number) => void;
 };
 
 export function FileGrid({
@@ -24,6 +26,8 @@ export function FileGrid({
   onSelect,
   onOpen,
   onVisibleEntries,
+  restoreScrollTop = null,
+  onScrollTop,
 }: Props) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(800);
@@ -74,8 +78,20 @@ export function FileGrid({
     onVisibleEntries(visibleEntries);
   }, [visibleEntries, onVisibleEntries]);
 
+  useLayoutEffect(() => {
+    const node = parentRef.current;
+    if (!node || restoreScrollTop === null) {
+      return;
+    }
+    node.scrollTop = restoreScrollTop;
+  }, [entries, restoreScrollTop]);
+
   return (
-    <div ref={parentRef} className="grid-scroll">
+    <div
+      ref={parentRef}
+      className="grid-scroll"
+      onScroll={(event) => onScrollTop?.(event.currentTarget.scrollTop)}
+    >
       <div
         style={{
           height: virtualizer.getTotalSize(),

@@ -282,6 +282,15 @@ fn volume_id_of(path: &Path, meta: &Metadata) -> Option<String> {
     }
 }
 
+/// True when this path may use file-ID follow (APFS, or a test override).
+/// Uses metadata only and does not open file contents.
+pub fn volume_id_is_stable_for_path(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => volume_id_is_stable(path, &meta),
+        Err(_) => false,
+    }
+}
+
 fn volume_id_is_stable(path: &Path, meta: &Metadata) -> bool {
     if volume_id_of(path, meta).is_none() {
         return false;

@@ -6,7 +6,7 @@ use crate::fingerprint::{
 
 const MAX_CANDIDATES: usize = 10;
 use crate::meta_db::{
-    find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
+    find_bound_under_tx, find_by_partial_hash_tx, find_by_path_tx, find_by_volume_file_tx,
     find_missing_by_partial_hash_tx, list_all_tags, mark_missing, normalize_source_url,
     purge_empty_missing_tx, save_metadata, set_full_hash, upsert_fingerprint, validate_rating,
     FileRecord, MetaDb, StoredMetadata,
@@ -47,6 +47,8 @@ pub struct FileMetadataDto {
 #[derive(Clone)]
 pub struct MetadataStore {
     db: Arc<Mutex<MetaDb>>,
+    #[cfg(test)]
+    follow_fingerprint_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -100,7 +102,21 @@ impl MetadataStore {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         Ok(Self {
             db: Arc::new(Mutex::new(MetaDb::open(path)?)),
+            #[cfg(test)]
+            follow_fingerprint_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    pub fn follow_fingerprint_count(&self) -> usize {
+        self.follow_fingerprint_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn reset_follow_fingerprint_count(&self) {
+        self.follow_fingerprint_count
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn upsert_fingerprint(&self, path: &Path) -> Result<FileMetadataDto, AppError> {
@@ -182,6 +198,141 @@ impl MetadataStore {
     pub fn file_row_count(&self) -> Result<i64, AppError> {
         let db = self.db.lock().expect("metadata db lock");
         db.file_row_count()
+    }
+
+    /// Follow a path that may already have metadata. Rebinds only in the
+    /// certain PR #3 cases, never creates a row for an untracked file, and
+    /// never reads dataless file contents (`compute_fingerprint` skips them).
+    pub fn follow_existing_at(&self, path: &Path) -> Result<Vec<String>, AppError> {
+        let link_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if link_meta.is_dir() {
+            return self.follow_tree(path);
+        }
+        if !link_meta.is_file() && !link_meta.file_type().is_symlink() {
+            return Ok(Vec::new());
+        }
+
+        #[cfg(test)]
+        self.follow_fingerprint_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fingerprint = match compute_fingerprint(path) {
+            Ok(fingerprint) => fingerprint,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let prepared = self.prepare_outside_tx(&fingerprint)?;
+        let mut changed = Vec::new();
+
+        match prepared.path_match {
+            PathMatch::SameIdentity => {
+                if let Some(record) = prepared.path_record.as_ref() {
+                    if fingerprint_differs(record, &fingerprint) {
+                        self.write_bound(path, None, false)?;
+                        changed.push(fingerprint.path.clone());
+                    }
+                }
+            }
+            PathMatch::Replaced => {
+                if let Some(record) = prepared.path_record.as_ref() {
+                    if let Some(old_path) = record.last_path.clone() {
+                        self.mark_row_missing(record.id)?;
+                        changed.push(old_path);
+                    }
+                }
+            }
+            PathMatch::None => {
+                if let Some(record) = prepared.file_id_record.as_ref() {
+                    let old_path = record.last_path.clone();
+                    let dto = self.rebind(path)?;
+                    if dto.rebound {
+                        if let Some(previous) = old_path {
+                            if previous != dto.path {
+                                changed.push(previous);
+                            }
+                        }
+                        changed.push(dto.path);
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn follow_tree(&self, dir: &Path) -> Result<Vec<String>, AppError> {
+        let mut changed = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let reader = match fs::read_dir(&current) {
+                Ok(reader) => reader,
+                Err(_) => continue,
+            };
+            for item in reader.flatten() {
+                let child = item.path();
+                let meta = match fs::symlink_metadata(&child) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(child);
+                    continue;
+                }
+                if meta.is_file() {
+                    changed.extend(self.follow_existing_at(&child)?);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn bound_under(&self, prefix: &str) -> Result<Vec<FileRecord>, AppError> {
+        let prefix = normalize_watch_path(Path::new(prefix));
+        let prefix = prefix.to_string_lossy();
+        let db = self.db.lock().expect("metadata db lock");
+        db.with_read(|conn| find_bound_under_tx(conn, prefix.as_ref()))
+    }
+
+    pub fn bound_at(&self, path: &str) -> Result<Option<FileRecord>, AppError> {
+        let path = normalize_watch_path(Path::new(path));
+        let path = path.to_string_lossy();
+        let db = self.db.lock().expect("metadata db lock");
+        db.with_read(|conn| find_by_path_tx(conn, path.as_ref()))
+    }
+
+    pub fn mark_absent_path(&self, path: &str, is_dir: bool) -> Result<Vec<String>, AppError> {
+        let normalized = normalize_watch_path(Path::new(path));
+        let normalized = normalized.to_string_lossy().into_owned();
+        if fs::symlink_metadata(&normalized).is_ok() {
+            return Ok(Vec::new());
+        }
+        let rows = if is_dir {
+            self.bound_under(&normalized)?
+        } else {
+            match self.bound_at(&normalized)? {
+                Some(row) => vec![row],
+                None => Vec::new(),
+            }
+        };
+        let mut changed = Vec::new();
+        for row in rows {
+            if let Some(last_path) = row.last_path.clone() {
+                if fs::symlink_metadata(&last_path).is_ok() {
+                    continue;
+                }
+                self.mark_row_missing(row.id)?;
+                changed.push(last_path);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn mark_row_missing(&self, id: i64) -> Result<(), AppError> {
+        let mut db = self.db.lock().expect("metadata db lock");
+        db.with_tx(|tx| mark_missing(tx, id))
     }
 
     fn write_bound(
@@ -590,6 +741,43 @@ fn rename_follow_allowed(record: &FileRecord, fingerprint: &FileFingerprint) -> 
 
 fn content_matches(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
     same_identity(record, fingerprint)
+}
+
+fn fingerprint_differs(record: &FileRecord, fingerprint: &FileFingerprint) -> bool {
+    record.size != fingerprint.size
+        || record.modified_ms != fingerprint.modified_ms
+        || record.partial_hash != fingerprint.partial_hash
+        || record.last_path.as_deref() != Some(fingerprint.path.as_str())
+}
+
+/// Resolve a watch path to the same canonical form stored in the metadata DB.
+/// Deleted files cannot be canonicalized directly, so the nearest existing
+/// ancestor is resolved and the missing suffix is appended. This matters on
+/// macOS, where `/var` is a symlink to `/private/var`.
+pub fn normalize_watch_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut current = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while let Some(name) = current.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            let mut resolved = canonical_parent;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        current = parent.to_path_buf();
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
