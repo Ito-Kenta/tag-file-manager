@@ -458,7 +458,7 @@ export default function App() {
       className="app-shell"
       data-app-shell
       style={{
-        gridTemplateColumns: `${panes.sidebar}px 8px minmax(0, 1fr) 8px ${panes.inspector}px`,
+        gridTemplateColumns: `${panes.sidebar}px var(--pane-gap) minmax(0, 1fr) var(--pane-gap) ${panes.inspector}px`,
       }}
     >
       <Sidebar
