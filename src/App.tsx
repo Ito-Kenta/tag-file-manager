@@ -118,9 +118,9 @@ export default function App() {
   const selectedEntries = useMemo(
     () =>
       selection.paths
-        .map((path) => sortedEntries.find((entry) => entry.path === path))
+        .map((path) => visibleEntries.find((entry) => entry.path === path))
         .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
-    [selection.paths, sortedEntries],
+    [selection.paths, visibleEntries],
   );
   const selectedEntry = selectedEntries.length === 1 ? (selectedEntries[0] ?? null) : null;
   const inspectorResolution = !selectedEntry
