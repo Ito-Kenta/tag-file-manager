@@ -7,6 +7,7 @@ import {
   normalizeSourceUrl,
   payloadIncludesPath,
   removeTag,
+  mergeConcurrentTags,
   mergeReloadedDraft,
   toggleRating,
 } from "./metadataApi";
@@ -76,6 +77,24 @@ describe("reload merge", () => {
       rating: 5,
       sourceUrl: "ftp://invalid",
     });
+  });
+});
+
+describe("concurrent tag merge", () => {
+  it("keeps bulk-added tags when a single-item save did not edit tags", () => {
+    expect(mergeConcurrentTags(["旅行"], ["旅行"], ["旅行", "仕事"])).toEqual([
+      "旅行",
+      "仕事",
+    ]);
+  });
+
+  it("applies the local tag delta on top of the latest stored tags", () => {
+    expect(mergeConcurrentTags(["旅行", "海"], ["旅行"], ["旅行", "仕事"])).toEqual([
+      "旅行",
+      "仕事",
+      "海",
+    ]);
+    expect(mergeConcurrentTags([], ["旅行"], ["旅行", "仕事"])).toEqual(["仕事"]);
   });
 });
 

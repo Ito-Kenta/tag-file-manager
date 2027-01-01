@@ -67,6 +67,68 @@ describe("FileGrid virtualization", () => {
     });
   });
 
+  it("reports Cmd and Shift modifiers from card clicks", async () => {
+    const onSelect = vi.fn();
+    const { container } = render(
+      <FileGrid
+        entries={makeEntries(8)}
+        selectedPaths={["/Demo/file-1.jpg", "/Demo/file-3.jpg"]}
+        thumbnails={{}}
+        thumbSize={128}
+        onSelect={onSelect}
+        onOpen={() => undefined}
+        onVisibleEntries={() => undefined}
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelectorAll(".card").length).toBeGreaterThan(0);
+    });
+    const cards = [...container.querySelectorAll(".card")] as HTMLButtonElement[];
+    const first = cards.find((card) => card.textContent?.includes("file-1.jpg"));
+    const second = cards.find((card) => card.textContent?.includes("file-2.jpg"));
+    expect(first?.classList.contains("selected")).toBe(true);
+    expect(first?.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(second as HTMLButtonElement, { metaKey: true });
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/Demo/file-2.jpg" }),
+      { metaKey: true, shiftKey: false },
+    );
+    fireEvent.click(second as HTMLButtonElement, { shiftKey: true });
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/Demo/file-2.jpg" }),
+      { metaKey: false, shiftKey: true },
+    );
+  });
+
+  it("keeps selection styling for items that remain selected", async () => {
+    const { container, rerender } = render(
+      <FileGrid
+        entries={makeEntries(8)}
+        selectedPaths={["/Demo/file-0.jpg", "/Demo/file-7.jpg"]}
+        thumbnails={{}}
+        thumbSize={128}
+        onSelect={() => undefined}
+        onOpen={() => undefined}
+        onVisibleEntries={() => undefined}
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector(".card.selected")).toBeTruthy();
+    });
+    rerender(
+      <FileGrid
+        entries={makeEntries(8)}
+        selectedPaths={["/Demo/file-0.jpg", "/Demo/file-7.jpg"]}
+        thumbnails={{}}
+        thumbSize={128}
+        onSelect={() => undefined}
+        onOpen={() => undefined}
+        onVisibleEntries={() => undefined}
+      />,
+    );
+    expect(container.querySelectorAll(".card.selected").length).toBeGreaterThan(0);
+  });
+
   it("restores the center pane scroll position after a reload", async () => {
     const onScrollTop = vi.fn();
     const { container, rerender } = render(

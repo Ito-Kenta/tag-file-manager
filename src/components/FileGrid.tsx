@@ -6,12 +6,18 @@ import { cardHeight, gridColumnCount } from "../lib/layout";
 import { mediaSrc } from "../lib/mediaSrc";
 import { FileIcon } from "./FileIcon";
 
+type SelectModifiers = {
+  metaKey: boolean;
+  shiftKey: boolean;
+};
+
 type Props = {
   entries: DirEntry[];
-  selectedPath: string | null;
+  selectedPath?: string | null;
+  selectedPaths?: Iterable<string>;
   thumbnails: Record<string, string>;
   thumbSize: number;
-  onSelect: (entry: DirEntry) => void;
+  onSelect: (entry: DirEntry, modifiers?: SelectModifiers) => void;
   onOpen: (entry: DirEntry) => void;
   onVisibleEntries: (entries: DirEntry[]) => void;
   restoreScrollTop?: number | null;
@@ -20,7 +26,8 @@ type Props = {
 
 export function FileGrid({
   entries,
-  selectedPath,
+  selectedPath = null,
+  selectedPaths,
   thumbnails,
   thumbSize,
   onSelect,
@@ -29,6 +36,11 @@ export function FileGrid({
   restoreScrollTop = null,
   onScrollTop,
 }: Props) {
+  const selected = selectedPaths
+    ? selectedPaths instanceof Set
+      ? selectedPaths
+      : new Set(selectedPaths)
+    : new Set(selectedPath ? [selectedPath] : []);
   const parentRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(800);
 
@@ -118,12 +130,18 @@ export function FileGrid({
             >
               {rowEntries.map((entry) => {
                 const thumb = thumbnails[entry.path];
-                const selected = selectedPath === entry.path;
+                const isSelected = selected.has(entry.path);
                 return (
                   <button
                     key={entry.path}
-                    className={`card ${selected ? "selected" : ""}`}
-                    onClick={() => onSelect(entry)}
+                    className={`card ${isSelected ? "selected" : ""}`}
+                    aria-selected={isSelected}
+                    onClick={(event) =>
+                      onSelect(entry, {
+                        metaKey: event.metaKey || event.ctrlKey,
+                        shiftKey: event.shiftKey,
+                      })
+                    }
                     onDoubleClick={() => onOpen(entry)}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
